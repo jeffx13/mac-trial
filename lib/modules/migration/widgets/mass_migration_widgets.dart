@@ -1,0 +1,139 @@
+import 'package:material_ui/material_ui.dart';
+import 'package:shiori/shiori.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:mangayomi/eval/model/m_manga.dart';
+import 'package:mangayomi/models/manga.dart';
+import 'package:mangayomi/models/source.dart';
+import 'package:mangayomi/modules/browse/sources/widgets/source_list_tile.dart';
+import 'package:mangayomi/providers/l10n_providers.dart';
+import 'package:mangayomi/utils/cached_network.dart';
+
+class MassMigrationSourceIcon extends StatelessWidget {
+  const MassMigrationSourceIcon({required this.source, super.key});
+
+  final Source? source;
+
+  @override
+  Widget build(BuildContext context) => SourceIcon(iconUrl: source?.iconUrl);
+}
+
+class MassMigrationCover extends ConsumerWidget {
+  const MassMigrationCover({
+    this.libraryItem,
+    this.remoteItem,
+    this.source,
+    this.width = 72,
+    this.height = 104,
+    super.key,
+  });
+
+  final Manga? libraryItem;
+  final MManga? remoteItem;
+  final Source? source;
+  final double width;
+  final double height;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final image = switch ((remoteItem, source, libraryItem)) {
+      (final title?, final source?, _) => listedCover(title, source, ref),
+      (_, _, final manga?) => resolveCoverImage(manga, ref),
+      _ => null,
+    };
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(ShioriShape.cover),
+      child: ColoredBox(
+        color: context.shiori.color.ink2,
+        child: image == null
+            ? SizedBox(width: width, height: height)
+            : RetriedCover(
+                image,
+                width: width,
+                height: height,
+                failed: const MissingCover(),
+                keepsLast: false,
+              ),
+      ),
+    );
+  }
+}
+
+class MassMigrationChapterSection extends StatelessWidget {
+  const MassMigrationChapterSection({
+    required this.title,
+    required this.chapters,
+    required this.itemType,
+    super.key,
+  });
+
+  final String title;
+  final List<String> chapters;
+  final ItemType itemType;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = context.l10n;
+    return ExpansionTile(
+      tilePadding: EdgeInsets.zero,
+      childrenPadding: EdgeInsets.zero,
+      dense: true,
+      title: Text.rich(
+        TextSpan(
+          text: title,
+          children: [
+            TextSpan(
+              text: ' · ${chapters.length}',
+              style: TextStyle(
+                color: context.shiori.color.fgMuted,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          ],
+        ),
+      ),
+      children: [
+        if (chapters.isEmpty)
+          Padding(
+            padding: const EdgeInsets.only(bottom: ShioriSpace.s12),
+            child: Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: Text(
+                itemType == ItemType.anime
+                    ? l10n.no_episodes
+                    : l10n.no_chapters,
+                style: context.shiori.caption,
+              ),
+            ),
+          )
+        else
+          ...chapters
+              .take(12)
+              .map(
+                (chapter) => ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(
+                    chapter,
+                    style: context.shiori.text.row.copyWith(
+                      color: context.shiori.color.fg,
+                    ),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ),
+        if (chapters.length > 12)
+          Padding(
+            padding: const EdgeInsets.only(bottom: ShioriSpace.s12),
+            child: Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: Text(
+                l10n.mass_migration_and_more_chapters(chapters.length - 12),
+                style: context.shiori.caption,
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+}

@@ -1,0 +1,99 @@
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:mangayomi/modules/player/utils/player_shortcuts.dart';
+import 'package:mangayomi/modules/reader_common/mixins/reader_gestures.dart';
+import 'package:mangayomi/modules/reader_common/key_bindings.dart';
+
+import '../../support/test_db.dart';
+
+void main() {
+  const ctrlB = KeyCombo(LogicalKeyboardKey.keyB, control: true);
+
+  test('only the changed keys are saved, and read back', () {
+    expect(encodeKeyBindings(defaultKeyBindings), isEmpty);
+    final saved = encodeKeyBindings({
+      ...defaultKeyBindings,
+      PlayerShortcut.mute: [ctrlB],
+    });
+    expect(saved, ['player.mute=c+${LogicalKeyboardKey.keyB.keyId}']);
+    final read = resolveKeyBindings([...saved, 'garbage', 'reader.nope=1']);
+    expect(read[PlayerShortcut.mute], [ctrlB]);
+    expect(read[ReaderShortcut.toggleBars], [
+      const KeyCombo(LogicalKeyboardKey.keyM),
+    ]);
+  });
+
+  test('the player\'s fixed keys count as taken for the player only', () {
+    const f1 = KeyCombo(LogicalKeyboardKey.f1);
+    expect(
+      shortcutFor(defaultKeyBindings, f1, sameKindAs: PlayerShortcut.skipIntro),
+      PlayerShortcut.showShortcuts,
+    );
+    expect(
+      shortcutFor(defaultKeyBindings, f1, sameKindAs: ReaderShortcut.leave),
+      isNull,
+    );
+  });
+
+  test('a key another action has taken is not given back by a reset', () async {
+    await openTestDb();
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+    container.listen(keyBindingsStateProvider, (_, _) {});
+    final keys = container.read(keyBindingsStateProvider.notifier)
+      ..set(ReaderShortcut.nextPage, [ctrlB])
+      ..set(ReaderShortcut.previousChapter, [
+        defaultKeyBindings[ReaderShortcut.nextPage]!.first,
+      ]);
+    expect(keys.reset(ReaderShortcut.nextPage), ReaderShortcut.previousChapter);
+    expect(container.read(keyBindingsStateProvider)[ReaderShortcut.nextPage], [
+      ctrlB,
+    ]);
+
+    expect(keys.reset(ReaderShortcut.previousChapter), isNull);
+    expect(keys.reset(ReaderShortcut.nextPage), isNull);
+    expect(
+      encodeKeyBindings(container.read(keyBindingsStateProvider)),
+      isEmpty,
+    );
+  });
+
+  testWidgets('the reader follows a rebound key', (tester) async {
+    final calls = <String>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ReaderKeyboardHandler(
+          onNextChapter: () => calls.add('next chapter'),
+          bindings: {
+            ...defaultKeyBindings,
+            ReaderShortcut.nextChapter: [ctrlB],
+          },
+        ).wrapWithKeyboardListener(child: const SizedBox.expand()),
+      ),
+    );
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyN);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyB);
+    expect(calls, isEmpty);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyB);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    expect(calls, ['next chapter']);
+  });
+
+  test('the lists show the rebound keys', () {
+    final bindings = {
+      ...defaultKeyBindings,
+      PlayerShortcut.mute: [ctrlB],
+    };
+    final keys = Map.fromEntries(
+      playerShortcutKeys(bindings: bindings).map((e) => MapEntry(e.$1, e.$2)),
+    );
+    expect(keys[PlayerShortcut.mute], ['Ctrl B']);
+    expect(keys[PlayerShortcut.showShortcuts], ['?', 'F1']);
+    final reader = readerShortcutKeys().map((e) => e.$2).toList();
+    expect(reader.first, ['←', '↑', '⇧ Space']);
+  });
+}

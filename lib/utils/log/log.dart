@@ -1,0 +1,19 @@
+import 'dart:async';
+
+bool useLogger = false;
+
+class Logger {
+  static final StreamController<(LoggerLevel, String, DateTime)>
+  _logStreamController =
+      StreamController<(LoggerLevel, String, DateTime)>.broadcast();
+
+  static StreamController<(LoggerLevel, String, DateTime)>
+  get logStreamController => _logStreamController;
+
+  static void Function(LoggerLevel level, String content) add = _add;
+
+  static void _add(LoggerLevel level, String content) =>
+      _logStreamController.add((level, content, DateTime.now()));
+}
+
+enum LoggerLevel { error, warning, info }

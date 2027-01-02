@@ -1,0 +1,153 @@
+import 'package:mangayomi/l10n/generated/app_localizations_en.dart';
+import 'package:mangayomi/services/crash_report.dart';
+import 'package:mangayomi/utils/app_identity.dart';
+
+const _template = 'report_issue.yml';
+
+/// GitHub ignores prefilled values in very long URLs
+const _maxFieldLength = 2500;
+const _maxIssueUrlLength = 6000;
+
+Uri buildIssueUrl(
+  CrashReport report, {
+  required String appVersion,
+  required String device,
+  String? logs,
+}) {
+  if (!isReportableFailure(report)) {
+    throw ArgumentError.value(
+      report,
+      'report',
+      'Only $appName app failures can be filed in this repository',
+    );
+  }
+  final cause = report.likelyCause?.text(AppLocalizationsEn());
+
+  final whatHappened = StringBuffer()
+    ..writeln(
+      'The app caught this on its own; I am sending the report it made.',
+    )
+    ..writeln()
+    ..writeln('- Screen: ${report.screen ?? 'not recorded'}')
+    ..writeln('- When: ${report.time.toIso8601String()}')
+    ..writeln('- Caught by: ${report.source}');
+  if (report.occurrences > 1) {
+    whatHappened.writeln('- Occurrences captured: ${report.occurrences}');
+  }
+
+  final actual = StringBuffer()
+    ..writeln('```')
+    ..writeln(report.error)
+    ..writeln('```');
+  if (cause != null) {
+    actual
+      ..writeln()
+      ..writeln('Likely cause, as the app reads it: $cause');
+  }
+
+  final details = StringBuffer();
+  if (report.stack != null) {
+    details
+      ..writeln('<details><summary>Stack trace</summary>')
+      ..writeln()
+      ..writeln('```')
+      ..writeln(report.stack)
+      ..writeln('```')
+      ..writeln()
+      ..writeln('</details>');
+  }
+  if (logs != null && logs.trim().isNotEmpty) {
+    details
+      ..writeln()
+      ..writeln('<details><summary>Recent errors</summary>')
+      ..writeln()
+      ..writeln('```')
+      ..writeln(logs.trim())
+      ..writeln('```')
+      ..writeln()
+      ..writeln('</details>');
+  }
+  details
+    ..writeln()
+    ..writeln(
+      'URLs are reduced to their host and file paths to `~` before this '
+      'report is written, so it does not carry titles or library contents.',
+    );
+
+  final query = <String, String>{
+    'template': _template,
+    'title': _issueTitle(report),
+    'reproduce-steps': _cap(whatHappened.toString()),
+    'actual-behavior': _cap(actual.toString()),
+    'expected-behavior': 'No error.',
+    'app-version': appVersion,
+    'device': device,
+    'other-details': _cap(details.toString()),
+  };
+  return _fitIssueUrl(query);
+}
+
+String recentErrorsText(List<CrashReport> reports, {int take = 5}) {
+  final recent = reports.length <= take
+      ? reports
+      : reports.sublist(reports.length - take);
+  return recent
+      .map(
+        (r) =>
+            '[${r.time.toIso8601String()}][${r.source}]'
+            '${r.screen == null ? '' : '[${r.screen}]'}'
+            '${r.occurrences > 1 ? '[x${r.occurrences}]' : ''} ${r.error}',
+      )
+      .join('\n');
+}
+
+String _cap(String value) {
+  return _capTo(value, _maxFieldLength);
+}
+
+String _capTo(String value, int limit) {
+  final trimmed = value.trim();
+  if (trimmed.length <= limit) return trimmed;
+  const suffix = '\n... truncated';
+  if (limit <= suffix.length) return suffix.substring(0, limit);
+  return '${trimmed.substring(0, limit - suffix.length)}$suffix';
+}
+
+String _issueTitle(CrashReport report) {
+  final rawContext = report.screen ?? report.source;
+  final context = _capTo(
+    rawContext.replaceAll(RegExp(r'\s+'), ' '),
+    40,
+  ).replaceAll('\n', '');
+  return _capTo('[Bug][$context] ${report.summary}', 180).replaceAll('\n', '');
+}
+
+Uri _fitIssueUrl(Map<String, String> query) {
+  Uri build() => Uri.https('github.com', '/$appRepository/issues/new', query);
+
+  var url = build();
+  const floors = <String, int>{
+    'other-details': 240,
+    'reproduce-steps': 160,
+    'actual-behavior': 300,
+    'device': 80,
+    'title': 100,
+  };
+  while (url.toString().length > _maxIssueUrlLength) {
+    var changed = false;
+    for (final entry in floors.entries) {
+      final value = query[entry.key]!;
+      if (value.length <= entry.value) continue;
+      final reduction = value.length ~/ 4 < 64 ? 64 : value.length ~/ 4;
+      final nextLength = value.length - reduction < entry.value
+          ? entry.value
+          : value.length - reduction;
+      query[entry.key] = _capTo(value, nextLength);
+      changed = true;
+      break;
+    }
+    if (!changed) break;
+    url = build();
+  }
+  return url;
+}

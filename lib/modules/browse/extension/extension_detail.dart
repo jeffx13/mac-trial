@@ -1,0 +1,228 @@
+import 'dart:convert';
+
+import 'package:material_ui/material_ui.dart';
+import 'package:mangayomi/modules/browse/extension/widgets/extension_list_tile_widget.dart';
+import 'package:mangayomi/modules/browse/widgets/source_code_error_banner.dart';
+import 'package:shiori/shiori.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
+import 'package:mangayomi/services/http/site_cookies.dart';
+import 'package:mangayomi/utils/toast.dart';
+import 'package:mangayomi/eval/model/source_preference.dart';
+import 'package:mangayomi/repositories/source_repository.dart';
+import 'package:mangayomi/models/source.dart';
+import 'package:mangayomi/services/extension_preferences_service.dart';
+import 'package:mangayomi/modules/browse/extension/widgets/source_preference_widget.dart';
+import 'package:mangayomi/modules/browse/sources/widgets/source_list_tile.dart';
+import 'package:mangayomi/modules/widgets/entry_badge_chip.dart';
+import 'package:mangayomi/modules/browse/widgets/extension_server_warning_banner.dart';
+import 'package:mangayomi/providers/l10n_providers.dart';
+import 'package:mangayomi/services/get_source_baseurl.dart';
+import 'package:mangayomi/providers/browse_state_provider.dart';
+import 'package:mangayomi/utils/language.dart';
+import 'package:mangayomi/utils/platform_utils.dart';
+import 'package:mangayomi/services/external_browser.dart';
+
+class ExtensionDetail extends ConsumerStatefulWidget {
+  final Source source;
+  const ExtensionDetail({super.key, required this.source});
+
+  @override
+  ConsumerState<ExtensionDetail> createState() => _ExtensionDetailState();
+}
+
+class _ExtensionDetailState extends ConsumerState<ExtensionDetail> {
+  late Source source = sourceRepository.getById(widget.source.id!)!;
+  late List<SourcePreference>? sourcePreference = _preferences();
+
+  List<SourcePreference>? _preferences() {
+    try {
+      if (source.sourceCodeLanguage == SourceCodeLanguage.mihon &&
+          source.preferenceList != null) {
+        return (jsonDecode(source.preferenceList!) as List)
+            .map((e) => SourcePreference.fromJson(e))
+            .toList();
+      }
+      return preferencesOf(source);
+    } catch (e) {
+      return null;
+    }
+  }
+
+  Future<void> _reread() async {
+    final now = await sourceRepository.latest(source.id!);
+    if (now == null || !mounted) return;
+    setState(() {
+      source = now;
+      sourcePreference = _preferences();
+    });
+  }
+
+  Future<void> _launchInBrowser(Uri url) async {
+    if (!await ExternalBrowser.open(url.toString()) && mounted) {
+      botToast(context.l10n.could_not_launch_url(url.toString()));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = l10nLocalizations(context)!;
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(l10n.extension_detail),
+        leading: BackButton(onPressed: () => Navigator.pop(context, source)),
+        actions: [
+          if (source.repo?.website != null)
+            IconButton(
+              tooltip: context.l10n.open_in_browser,
+              onPressed: () {
+                _launchInBrowser(Uri.parse(source.repo!.website!));
+              },
+              icon: Icon(Symbols.open_in_new_rounded),
+            ),
+        ],
+      ),
+      body: SingleChildScrollView(
+        child: Column(
+          children: [
+            if (source.sourceCodeLanguage == SourceCodeLanguage.mihon)
+              const ExtensionServerWarningBanner(),
+            _Header(source: source),
+            SourceCodeErrorBanner(source: source, onEdited: _reread),
+            ShioriSettingsGroup(
+              children: [
+                ShioriSettingRow(
+                  icon: Symbols.explore_rounded,
+                  title: l10n.browse,
+                  arrow: true,
+                  onTap: () => openSource(
+                    context,
+                    source,
+                    source.itemType,
+                    latest: false,
+                  ),
+                ),
+                if (ref.watch(developerModeStateProvider))
+                  ShioriSettingRow(
+                    icon: Symbols.code_rounded,
+                    title: l10n.edit_code,
+                    arrow: true,
+                    onTap: () async {
+                      await context.push('/codeEditor', extra: source.id);
+                      await _reread();
+                    },
+                  ),
+                if ((source.isLocal ?? false) &&
+                    ref.watch(developerModeStateProvider))
+                  ShioriSettingRow(
+                    icon: Symbols.edit_rounded,
+                    title: l10n.edit_metadata,
+                    arrow: true,
+                    onTap: () async {
+                      await context.push('/createExtension', extra: source);
+                      await _reread();
+                    },
+                  ),
+                ShioriSettingRow(
+                  icon: Symbols.cookie_rounded,
+                  title: l10n.delete_all_cookies,
+                  onTap: () async {
+                    final confirmed = await showShioriConfirm(
+                      context,
+                      title: l10n.delete_all_cookies,
+                      message: l10n.delete_cookies_message,
+                      confirmLabel: l10n.delete,
+                      destructive: true,
+                    );
+                    if (!confirmed) return;
+                    // A mirror picked in settings has its own cookies
+                    for (final address in {
+                      source.baseUrl ?? '',
+                      ref.read(sourceBaseUrlProvider(source: source)),
+                    }) {
+                      await SiteCookies.forget(address);
+                    }
+                    botToast(l10n.cookies_deleted);
+                  },
+                ),
+                ShioriSettingRow(
+                  icon: Symbols.delete_rounded,
+                  title: l10n.uninstall,
+                  destructive: true,
+                  onTap: () async {
+                    if (await confirmUninstall(context, source) &&
+                        context.mounted) {
+                      Navigator.pop(context);
+                    }
+                  },
+                ),
+              ],
+            ),
+            if (sourcePreference?.isNotEmpty ?? false)
+              ShioriSettingsGroup(
+                title: l10n.extension_settings,
+                children: [
+                  SourcePreferenceWidget(
+                    sourcePreference: sourcePreference!,
+                    source: source,
+                  ),
+                ],
+              ),
+            SizedBox(height: pageBottomInsets(context).bottom),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _Header extends StatelessWidget {
+  const _Header({required this.source});
+
+  final Source source;
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = context.shiori;
+    final l10n = context.l10n;
+    final meta = [
+      if (source.version?.isNotEmpty ?? false)
+        '${l10n.version} ${source.version}',
+      if (source.lang?.isNotEmpty ?? false)
+        languageName(context, source.lang!.toLowerCase()),
+    ].join(' · ');
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(
+        ShioriSpace.s16,
+        ShioriSpace.s16,
+        ShioriSpace.s16,
+        ShioriSpace.s8,
+      ),
+      child: Row(
+        spacing: ShioriSpace.s16,
+        children: [
+          SourceIcon(iconUrl: source.iconUrl, size: tokens.scaled(72)),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              spacing: ShioriSpace.s4,
+              children: [
+                Text(
+                  source.name ?? '',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: tokens.text.seriesTitle.copyWith(
+                    color: tokens.color.fg,
+                  ),
+                ),
+                if (meta.isNotEmpty) Text(meta, style: tokens.caption),
+                if (source.isNsfw ?? false)
+                  EntryBadgeChip(label: 'NSFW (18+)', tone: tokens.color.error),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}

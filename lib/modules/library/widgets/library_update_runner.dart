@@ -1,0 +1,183 @@
+import 'dart:async';
+
+import 'package:collection/collection.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
+import 'package:mangayomi/core/navigation/app_navigator.dart';
+import 'package:mangayomi/models/manga.dart';
+import 'package:mangayomi/modules/downloads/providers/download_queue.dart';
+import 'package:mangayomi/modules/updates/update_errors_screen.dart';
+import 'package:mangayomi/repositories/manga_repository.dart';
+import 'package:mangayomi/repositories/settings_repository.dart';
+import 'package:mangayomi/router/router.dart';
+import 'package:mangayomi/services/background_work/background_work.dart';
+import 'package:mangayomi/services/http/site_checks.dart';
+import 'package:mangayomi/services/library_updater.dart';
+import 'package:mangayomi/services/update_errors_provider.dart';
+import 'package:mangayomi/utils/connectivity.dart';
+import 'package:mangayomi/utils/localized_message.dart';
+import 'package:mangayomi/utils/log/logger.dart';
+import 'package:mangayomi/utils/toast.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:shiori/shiori.dart';
+
+void _showUpdates() {
+  final hidden = settingsRepository.current.hideItems ?? const <String>[];
+  hidden.contains('/updates')
+      ? navigatorKey.currentContext?.push('/updates')
+      : navigatorKey.currentContext?.go('/updates');
+}
+
+void _showErrors() => navigatorKey.currentState?.push(
+  createRoute(page: const UpdateErrorsScreen()),
+);
+
+void Function(String check, Manga manga) updateAfterCheck(
+  ProviderContainer container,
+) =>
+    (check, manga) => siteChecks.waitFor(
+      check,
+      () => _updateAgain(container, manga.id!),
+      who: manga.id,
+    );
+
+final _letIn = <int>{};
+
+void _updateAgain(ProviderContainer container, int mangaId) {
+  _letIn.add(mangaId);
+  if (_letIn.length > 1) return;
+  void start() {
+    final titles = mangaRepository.getAllByIds([..._letIn]).nonNulls.toList();
+    _letIn.clear();
+    if (titles.isEmpty) return;
+    unawaited(_update(container, titles, {for (final t in titles) t.itemType}));
+  }
+
+  if (!container.read(libraryUpdateProvider)) return scheduleMicrotask(start);
+  late final ProviderSubscription<bool> running;
+  running = container.listen(libraryUpdateProvider, (_, runs) {
+    if (runs) return;
+    running.close();
+    // Start after the old run has returned
+    scheduleMicrotask(start);
+  });
+}
+
+Future<void> updateLibrary({
+  required BuildContext context,
+  required List<Manga> mangaList,
+  required Set<ItemType> kinds,
+  String? doing,
+  bool wholeLibrary = false,
+}) => _update(
+  ProviderScope.containerOf(context, listen: false),
+  mangaList,
+  kinds,
+  doing: doing,
+  wholeLibrary: wholeLibrary,
+);
+
+Future<void> _update(
+  ProviderContainer container,
+  List<Manga> mangaList,
+  Set<ItemType> kinds, {
+  String? doing,
+  bool wholeLibrary = false,
+}) async {
+  mangaList = [
+    for (final m in mangaList)
+      if (!(m.isLocalArchive ?? false)) m,
+  ];
+  final l10n = localizedMessage((l10n) => l10n);
+  if (mangaList.isEmpty) {
+    botToast(l10n.nothing_to_update, second: 5);
+    return;
+  }
+  final named = kinds.map((kind) => kind.name).join(', ');
+  AppLogger.log("Starting $named library update...");
+  final notifier = container.read(libraryUpdateProvider.notifier);
+  if (container.read(libraryUpdateProvider)) {
+    botToast(
+      l10n.library_update_running,
+      second: 5,
+      actions: [ShioriToastAction(l10n.stop, notifier.stop)],
+    );
+    return;
+  }
+  notifier.begin();
+  VoidCallback? closeLine;
+  final LibraryUpdateResult result;
+  try {
+    if (await isOffline()) {
+      botToast(l10n.no_internet, second: 5, tone: ShioriToastTone.warning);
+      return;
+    }
+    BackgroundWork.startedByPerson(BackgroundWorkKind.libraryUpdate);
+    ShioriToastLine at(int done, int total) => ShioriToastLine(
+      icon: Symbols.sync_rounded,
+      title: doing ?? l10n.background_updating_library,
+      detail: l10n.done_of_total('$done', '$total'),
+      runs: true,
+      value: done == 0 ? null : done / total,
+      action: ShioriToastAction(l10n.stop, () {
+        closeLine?.call();
+        notifier.stop();
+      }),
+    );
+    final line = ValueNotifier(at(0, mangaList.length));
+    closeLine = standingLine(line);
+    result = await notifier.runUpdate(
+      mayGoOn: () async => !await isOffline(),
+      mangaList: mangaList,
+      itemtype: named,
+      wholeLibrary: wholeLibrary,
+      onProgress: (done, failed, total) => line.value = at(done, total),
+      onCheck: updateAfterCheck(container),
+      onLateDownloads: () => restartQueue(container),
+    );
+  } finally {
+    closeLine?.call();
+    notifier.end();
+  }
+  if (wholeLibrary && !result.stopped) {
+    unawaited(settingsRepository.update((s) => noteLibraryChecked(s, kinds)));
+  }
+  if (result.queued > 0) restartQueue(container);
+  final failed = result.failures.length - result.waiting;
+  container
+      .read(updateErrorsProvider.notifier)
+      .merge(result.attempted, result.failures);
+  final found = result.found;
+  final cutOff = result.cutOffAt != null;
+  if (result.stopped && found.isEmpty) {
+    if (cutOff) {
+      botToast(l10n.no_internet, second: 5, tone: ShioriToastTone.warning);
+    }
+    return;
+  }
+  final episodes = found[ItemType.anime];
+  final chapters = [?found[ItemType.manga], ?found[ItemType.novel]];
+  final onlyEpisodes = kinds.every((kind) => kind == ItemType.anime);
+  botToast(
+    [
+      if (chapters.isNotEmpty || found.isEmpty && !onlyEpisodes)
+        l10n.library_update_found(
+          chapters.map((f) => f.chapters).sum,
+          chapters.map((f) => f.titles).sum,
+        ),
+      if (episodes != null || found.isEmpty && onlyEpisodes)
+        l10n.library_update_found_episodes(
+          episodes?.chapters ?? 0,
+          episodes?.titles ?? 0,
+        ),
+      if (result.skipped > 0) l10n.library_update_skipped(result.skipped),
+      if (failed > 0) l10n.update_failed_count(failed),
+      if (cutOff) l10n.no_internet,
+    ].join('\n'),
+    second: failed > 0 ? 10 : 5,
+    actions: [
+      if (failed > 0) ShioriToastAction(l10n.update_errors, _showErrors),
+      if (found.isNotEmpty) ShioriToastAction(l10n.view, _showUpdates),
+    ],
+  );
+}

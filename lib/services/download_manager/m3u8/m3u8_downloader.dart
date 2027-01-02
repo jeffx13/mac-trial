@@ -1,0 +1,426 @@
+import 'dart:developer';
+import 'dart:convert';
+
+import 'package:crypto/crypto.dart';
+
+import 'dart:io';
+import 'dart:async';
+import 'dart:isolate';
+
+import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' show Client, Request;
+import 'package:mangayomi/models/chapter.dart';
+import 'package:mangayomi/models/video.dart';
+import 'package:mangayomi/repositories/settings_repository.dart';
+import 'package:mangayomi/services/http/hls_ads.dart';
+import 'package:mangayomi/services/http/m_client.dart';
+import 'package:mangayomi/services/download_manager/download_gate.dart';
+import 'package:mangayomi/services/download_manager/download_retry.dart';
+import 'package:mangayomi/services/download_manager/m3u8/m3u8_playlist.dart';
+import 'package:mangayomi/services/download_manager/m3u8/models/download.dart';
+import 'package:mangayomi/services/download_manager/m3u8/models/ts_info.dart';
+import 'package:mangayomi/services/download_manager/download_isolate_pool.dart';
+import 'package:mangayomi/services/download_manager/subtitle_download.dart';
+import 'package:mangayomi/services/downloaded_chapter.dart'
+    show segmentFolderPrefix;
+import 'package:mangayomi/services/http/stubborn_hosts.dart';
+import 'package:mangayomi/services/subtitles/subtitle_file.dart';
+import 'package:mangayomi/utils/log/logger.dart';
+import 'package:path/path.dart' as path;
+
+class M3u8Downloader {
+  final String m3u8Url;
+  final String downloadDir;
+  final Map<String, String>? headers;
+  final String fileName;
+  static const _concurrentDownloads = 4;
+  final Chapter chapter;
+  final List<Track>? subtitles;
+
+  final bool Function()? shouldStop;
+
+  final bool smallestVariant;
+
+  bool separateSound = false;
+
+  static Client? _client;
+  static Client get httpClient =>
+      _client ?? MClient.downloadClient(MClient.dohProvider);
+  @visibleForTesting
+  static set httpClient(Client? client) => _client = client;
+
+  M3u8Downloader({
+    required this.m3u8Url,
+    required this.downloadDir,
+    required this.fileName,
+    this.headers,
+    required this.chapter,
+    required this.subtitles,
+    this.shouldStop,
+    this.smallestVariant = false,
+  });
+
+  void _log(String message) {
+    if (kDebugMode) {
+      log('[M3u8Downloader] $message');
+    }
+    AppLogger.log(message);
+  }
+
+  void close() {
+    DownloadIsolatePool.instance.cancelTask('m3u8_${chapter.id}');
+  }
+
+  Future<T> _withRetry<T>(Future<T> Function() operation) => withRetry(
+    operation,
+    3,
+    (attempts, e) =>
+        M3u8DownloaderException('Operation failed after $attempts attempts', e),
+    timeout: const Duration(seconds: 30),
+  );
+
+  Future<List<M3u8Sound>> soundRenditions() async => m3u8SoundRenditions(
+    m3u8Url,
+    await _withRetry(() => _getM3u8Body(m3u8Url)),
+    smallest: smallestVariant,
+  );
+
+  Future<(List<TsInfo>, String)> _getTsList() async {
+    try {
+      var (playlistUri, m3u8Body) = await _getMediaPlaylist();
+      if (settingsRepository.currentOrNull?.skipStreamAds ?? true) {
+        m3u8Body = await withoutHlsAds(
+          m3u8Body,
+          playlistUri,
+          head: separateSound
+              ? null
+              : (segment) => hlsSegmentHead(
+                  httpClient,
+                  Request('GET', segment)..headers.addAll(headers ?? const {}),
+                ),
+        );
+      }
+      final tsList = m3u8Segments(playlistUri.toString(), m3u8Body);
+
+      _log("Total TS files to download: ${tsList.length}");
+
+      await _getKeys(tsList);
+
+      return (tsList, _shapeOf(m3u8Body));
+    } catch (e) {
+      throw M3u8DownloaderException('Failed to get TS list', e);
+    }
+  }
+
+  Future<void> download(void Function(DownloadProgress) onProgress) async {
+    try {
+      final (tsList, shape) = await _getTsList();
+
+      if (tsList.isEmpty) {
+        throw M3u8DownloaderException('Playlist contains no media segments');
+      }
+      if (shouldStop?.call() ?? false) {
+        throw const DownloadCancelledException();
+      }
+      final tempDir = await _segmentFolder(shape, tsList);
+      final missing = await _filterExistingSegments(tsList, tempDir);
+      // The pool forgets a stop that came before its next request
+      if (shouldStop?.call() ?? false) {
+        throw const DownloadCancelledException();
+      }
+      _log('Downloading ${missing.length} segments...');
+
+      await _fetchSegments(
+        missing,
+        tempDir,
+        (progress) => onProgress(
+          DownloadProgress(
+            tsList.length - missing.length + progress.completed,
+            tsList.length,
+            progress.itemType,
+            bytes: progress.bytes,
+          ),
+        ),
+      );
+      await _mergeSegments(fileName, tempDir, tsList.length);
+      try {
+        await Directory(tempDir).delete(recursive: true);
+      } catch (e) {
+        _log('Warning: Failed to clean up temporary directory: $e');
+      }
+      await downloadSubtitlesOf(
+        chapter,
+        subtitles,
+        downloadDir,
+        (file) =>
+            fetchSubtitle(file, httpClient, video: m3u8Url, headers: headers),
+        _log,
+      );
+      onProgress(
+        DownloadProgress(
+          1,
+          1,
+          chapter.manga.value!.itemType,
+          isCompleted: true,
+        ),
+      );
+    } catch (e) {
+      AppLogger.log("Download failed", logLevel: LogLevel.error);
+      AppLogger.log(e.toString(), logLevel: LogLevel.error);
+      throw M3u8DownloaderException('Download failed', e);
+    } finally {
+      close();
+    }
+  }
+
+  /// URLs may be signed per visit, so they can't identify a stream
+  Future<String> _segmentFolder(String shape, List<TsInfo> segments) async {
+    final parent = path.dirname(fileName);
+    final folder = path.join(parent, m3u8TempDirectoryName(chapter.id, shape));
+    for (final stale in await m3u8TempDirectoriesOf(
+      Directory(parent),
+      chapter.id,
+    )) {
+      if (stale.path != folder) {
+        try {
+          await stale.delete(recursive: true);
+        } catch (_) {}
+      }
+    }
+    await Directory(folder).create(recursive: true);
+    final address = File(path.join(folder, 'address'));
+    if (await address.exists() && await address.readAsString() == m3u8Url) {
+      return folder;
+    }
+    // Qualities can be cut alike, refetch the last segment and compare
+    final missing = {
+      for (final ts in await _filterExistingSegments(segments, folder)) ts.name,
+    };
+    final kept = segments.where((ts) => !missing.contains(ts.name)).lastOrNull;
+    if (kept != null) {
+      final check = Directory(path.join(folder, 'check'));
+      await check.create();
+      await _fetchSegments([kept], check.path, (_) {});
+      final saved = await File(path.join(folder, '${kept.name}.ts'))
+          .readAsBytes();
+      final fresh = await File(path.join(check.path, '${kept.name}.ts'))
+          .readAsBytes();
+      if (listEquals(saved, fresh)) {
+        await check.delete(recursive: true);
+      } else {
+        await Directory(folder).delete(recursive: true);
+        await Directory(folder).create();
+      }
+    }
+    await address.writeAsString(m3u8Url);
+    return folder;
+  }
+
+  String _shapeOf(String body) => [
+    for (final line in body.split('\n').map((l) => l.trim()))
+      if (line.startsWith('#EXTINF:'))
+        line.split(',').first
+      else if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:') ||
+          line.startsWith('#EXT-X-BYTERANGE:'))
+        line,
+  ].join('\n');
+
+  Future<List<TsInfo>> _filterExistingSegments(
+    List<TsInfo> tsList,
+    String tempDir,
+  ) async {
+    return tsList.where((ts) {
+      final file = File(path.join(tempDir, '${ts.name}.ts'));
+      return !file.existsSync() || file.lengthSync() == 0;
+    }).toList();
+  }
+
+  Future<void> _fetchSegments(
+    List<TsInfo> segments,
+    String directory,
+    void Function(DownloadProgress) onProgress,
+  ) async {
+    final completer = Completer<void>();
+
+    await DownloadIsolatePool.instance.submitM3u8Download(
+      taskId: 'm3u8_${chapter.id}',
+      segments: segments,
+      tempDir: directory,
+      concurrentDownloads: _concurrentDownloads,
+      headers: headers,
+      itemType: chapter.manga.value!.itemType,
+      onProgress: onProgress,
+      onComplete: () {
+        if (!completer.isCompleted) completer.complete();
+      },
+      onError: (error) {
+        if (!completer.isCompleted) completer.completeError(error);
+      },
+    );
+
+    return completer.future;
+  }
+
+  Future<void> _mergeSegments(
+    String outputFile,
+    String tempDir,
+    int totalSegments,
+  ) async {
+    _log('Merging segments...');
+    try {
+      await _mergeTsToMp4(outputFile, tempDir, totalSegments);
+      _log('Merge completed successfully');
+    } catch (e) {
+      throw M3u8DownloaderException('Failed to merge segments', e);
+    }
+  }
+
+  Future<void> _mergeTsToMp4(
+    String fileName,
+    String directory,
+    int total,
+  ) async {
+    try {
+      await Isolate.run(() => mergeM3u8Segments(fileName, directory, total));
+    } catch (e) {
+      throw M3u8DownloaderException('Failed to merge TS files', e);
+    }
+  }
+
+  static Future<bool?> answersWithPlaylist(
+    String url,
+    Map<String, String> headers,
+  ) async {
+    try {
+      final request = Request('GET', Uri.parse(url))
+        ..headers.addAll(headers)
+        ..headers[HttpHeaders.rangeHeader] = 'bytes=0-1023';
+      final response = await httpClient
+          .send(request)
+          .timeout(const Duration(seconds: 30));
+      final head = <int>[];
+      // Breaking out hangs up if the server ignores the range
+      await for (final chunk in response.stream.timeout(
+        const Duration(seconds: 30),
+      )) {
+        head.addAll(chunk);
+        if (head.length >= 16) break;
+      }
+      if (response.statusCode != 200 && response.statusCode != 206) return null;
+      final type = response.headers['content-type']?.toLowerCase() ?? '';
+      final start = utf8.decode(head.take(16).toList(), allowMalformed: true);
+      if (start.trimLeft().startsWith('#EXTM3U') || type.contains('mpegurl')) {
+        return true;
+      }
+      final isFile =
+          type.startsWith('video/') ||
+          type.startsWith('audio/') ||
+          beginsAsMedia(head);
+      return isFile ? false : null;
+    } catch (e) {
+      AppLogger.log('Could not tell what $url holds: $e');
+      return null;
+    }
+  }
+
+  Future<String> _getM3u8Body(String url) async {
+    if (url.startsWith('data:')) {
+      return utf8.decode(Uri.parse(url).data!.contentAsBytes());
+    }
+    final response = await httpClient
+        .get(Uri.parse(url), headers: headers)
+        .timeout(const Duration(seconds: 30));
+    if (response.statusCode != 200) {
+      throw M3u8DownloaderException('Failed to load m3u8 body');
+    }
+    // Playlists are UTF-8 but servers rarely say so
+    return utf8.decode(response.bodyBytes, allowMalformed: true);
+  }
+
+  Future<(Uri, String)> _getMediaPlaylist() async {
+    var playlistUri = Uri.parse(m3u8Url);
+    var body = await _withRetry(() => _getM3u8Body(playlistUri.toString()));
+
+    for (var depth = 0; depth < 5; depth++) {
+      final variantUrl = selectM3u8VariantUrl(
+        playlistUri.toString(),
+        body,
+        smallest: smallestVariant,
+      );
+      if (variantUrl == null) return (playlistUri, body);
+      playlistUri = Uri.parse(variantUrl);
+      body = await _withRetry(() => _getM3u8Body(playlistUri.toString()));
+    }
+    throw M3u8DownloaderException('Too many nested m3u8 playlists');
+  }
+
+  Future<void> _getKeys(List<TsInfo> pieces) async {
+    final keys = <String, Uint8List>{};
+    for (final piece in pieces) {
+      final url = piece.encryption?.url;
+      if (url == null) continue;
+      piece.key = keys[url] ??= await _getKey(url);
+    }
+  }
+
+  Future<Uint8List> _getKey(String url) async {
+    try {
+      final response = await _withRetry(
+        () => httpClient.get(Uri.parse(url), headers: headers),
+      );
+      if (response.statusCode != 200) {
+        throw M3u8DownloaderException(
+          'The key was refused (status ${response.statusCode})',
+        );
+      }
+      return Uint8List.fromList(response.bodyBytes);
+    } catch (e) {
+      throw M3u8DownloaderException('Failed to get the m3u8 key', e);
+    }
+  }
+}
+
+/// Keep short, long names exceed Windows' path limit
+String m3u8TempDirectoryName(int? chapterId, String stream) =>
+    '${segmentFolderPrefix(chapterId)}'
+    '${sha256.convert(utf8.encode(stream)).toString().substring(0, 16)}';
+
+Future<List<Directory>> m3u8TempDirectoriesOf(
+  Directory dir,
+  int? chapterId,
+) async {
+  if (!await dir.exists()) return const [];
+  final prefix = segmentFolderPrefix(chapterId);
+  return [
+    await for (final e in dir.list())
+      if (e is Directory && path.basename(e.path).startsWith(prefix)) e,
+  ];
+}
+
+Future<void> mergeM3u8Segments(
+  String output,
+  String directory,
+  int total,
+) async {
+  if (total <= 0) throw StateError('No segments to merge');
+  final partial = File('$output.part');
+  final sink = partial.openWrite();
+  try {
+    try {
+      for (var index = 1; index <= total; index++) {
+        final file = File(path.join(directory, 'TS_$index.ts'));
+        if (!await file.exists() || await file.length() == 0) {
+          throw StateError('Missing or empty segment $index');
+        }
+        await sink.addStream(file.openRead());
+      }
+      await sink.flush();
+    } finally {
+      await sink.close();
+    }
+    await partial.rename(output);
+  } catch (_) {
+    if (await partial.exists()) await partial.delete();
+    rethrow;
+  }
+}

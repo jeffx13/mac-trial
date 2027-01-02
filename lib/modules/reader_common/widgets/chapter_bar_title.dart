@@ -1,0 +1,62 @@
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:mangayomi/models/chapter.dart';
+import 'package:mangayomi/modules/reader_common/providers/chapter_display.dart';
+import 'package:mangayomi/modules/widgets/whole_text.dart';
+import 'package:mangayomi/providers/l10n_providers.dart';
+import 'package:mangayomi/providers/show_info_provider.dart';
+import 'package:shiori/shiori.dart';
+
+class ChapterBarTitle extends ConsumerWidget {
+  const ChapterBarTitle({
+    super.key,
+    required this.chapter,
+    this.onImage = false,
+  });
+
+  final Chapter? chapter;
+
+  final bool onImage;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final tokens = context.shiori;
+    final chapter = this.chapter;
+    final manga = chapter?.manga.value;
+    if (chapter == null || manga == null) return const SizedBox.shrink();
+    final byNumber = ref.watch(
+      chapterNumberDisplayProvider.select((ids) => ids.contains(manga.id)),
+    );
+    final titleColor = onImage ? Colors.white : tokens.color.fg;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        WholeText.name(
+          manga.name ?? '',
+          maxLines: 1,
+          style: tokens.text.row.copyWith(
+            color: titleColor,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        Text(
+          chapterDisplayName(
+            chapter,
+            manga,
+            context.l10n,
+            byNumber: byNumber,
+            web: ref.episodeDetail(manga, chapter),
+          ),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: onImage
+              ? tokens.caption.copyWith(
+                  color: Colors.white.withValues(alpha: 0.7),
+                )
+              : tokens.caption,
+        ),
+      ],
+    );
+  }
+}

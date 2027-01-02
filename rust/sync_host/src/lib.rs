@@ -1,0 +1,358 @@
+pub mod client;
+mod events;
+pub mod identity;
+mod limits;
+mod pairing;
+mod queue;
+pub mod server;
+mod verify;
+
+pub use client::{PeerClient, PeerResponse};
+pub use identity::{fingerprint_of_pem, Identity};
+pub use queue::{Listener, QueuedHost, QueuedRequest};
+pub use server::{Handler, Host, HostConfig, HostRequest, HostResponse, RequestKind};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    const CODE: &str = "K7Q2-M9XD-4TPA";
+
+    struct Setup {
+        host: Host,
+        host_identity: Identity,
+        paired: Identity,
+        stranger: Identity,
+        handled: Arc<Mutex<Vec<HostRequest>>>,
+    }
+
+    impl Setup {
+        fn url(&self) -> String {
+            format!("https://127.0.0.1:{}", self.host.local_addr().port())
+        }
+
+        fn client(&self, identity: &Identity) -> PeerClient {
+            self.client_pinned_to(identity, &self.host_identity.fingerprint)
+        }
+
+        fn client_pinned_to(&self, identity: &Identity, fingerprint: &str) -> PeerClient {
+            PeerClient::new(identity, &self.url(), fingerprint, Duration::from_secs(5)).unwrap()
+        }
+
+        fn handled(&self) -> usize {
+            self.handled.lock().unwrap().len()
+        }
+    }
+
+    fn config(identity: &Identity, paired: &[&Identity]) -> HostConfig {
+        HostConfig {
+            identity: identity.clone(),
+            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 0,
+            paired: paired.iter().map(|p| p.fingerprint.clone()).collect(),
+            allow_public_networks: false,
+            max_body_bytes: 1024,
+            response_timeout: Duration::from_secs(30),
+        }
+    }
+
+    async fn setup_with(change: impl FnOnce(&mut HostConfig)) -> Setup {
+        let host_identity = Identity::generate().unwrap();
+        let paired = Identity::generate().unwrap();
+        let stranger = Identity::generate().unwrap();
+        let handled = Arc::new(Mutex::new(Vec::new()));
+
+        let handler: Handler = {
+            let handled = handled.clone();
+            Arc::new(move |request: HostRequest| {
+                handled.lock().unwrap().push(request.clone());
+                Box::pin(async move {
+                    match request.kind {
+                        RequestKind::Sync if request.body == b"slow" => {
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                            HostResponse {
+                                status: 200,
+                                body: Vec::new(),
+                                approve_peer: false,
+                            }
+                        }
+                        RequestKind::Sync => HostResponse {
+                            status: 200,
+                            body: request.body,
+                            approve_peer: false,
+                        },
+                        RequestKind::Pair { device_name } => HostResponse {
+                            status: 200,
+                            body: b"{}".to_vec(),
+                            approve_peer: device_name != "Refused",
+                        },
+                    }
+                })
+            })
+        };
+
+        let mut host_config = config(&host_identity, &[&paired]);
+        change(&mut host_config);
+        let host = Host::start(host_config, handler).await.unwrap();
+
+        Setup {
+            host,
+            host_identity,
+            paired,
+            stranger,
+            handled,
+        }
+    }
+
+    async fn setup() -> Setup {
+        setup_with(|_| {}).await
+    }
+
+    #[tokio::test]
+    async fn a_paired_device_syncs() {
+        let s = setup().await;
+        let response = s
+            .client(&s.paired)
+            .sync(b"{\"since\":0}".to_vec())
+            .await
+            .unwrap();
+
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"{\"since\":0}");
+        let handled = s.handled.lock().unwrap();
+        assert_eq!(handled[0].kind, RequestKind::Sync);
+        assert_eq!(handled[0].peer_fingerprint, s.paired.fingerprint);
+        assert_eq!(handled[0].peer_address, "127.0.0.1");
+    }
+
+    #[tokio::test]
+    async fn a_host_with_another_fingerprint_gets_nothing() {
+        let s = setup().await;
+        let impostor = Identity::generate().unwrap().fingerprint;
+
+        let result = s
+            .client_pinned_to(&s.paired, &impostor)
+            .sync(b"secret".to_vec())
+            .await;
+
+        assert!(result.is_err());
+        assert_eq!(s.handled(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_unpaired_device_is_turned_away_at_the_handshake() {
+        let s = setup().await;
+        assert!(s.client(&s.stranger).sync(b"{}".to_vec()).await.is_err());
+        let refused = s.client(&s.stranger).pair(CODE, "Phone").await;
+        let why = format!("{:?}", refused.unwrap_err());
+        assert!(why.contains("AccessDenied"), "{why}");
+        assert_eq!(s.handled(), 0);
+    }
+
+    #[tokio::test]
+    async fn pairing_takes_the_code_once_and_the_hosts_approval() {
+        let s = setup().await;
+        s.host.open_pairing(CODE, Duration::from_secs(60)).unwrap();
+        let client = s.client(&s.stranger);
+
+        assert_eq!(client.sync(b"{}".to_vec()).await.unwrap().status, 403);
+
+        let response = client.pair(CODE, "Phone").await.unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            s.handled.lock().unwrap()[0].kind,
+            RequestKind::Pair {
+                device_name: "Phone".into()
+            }
+        );
+        assert!(s.host.paired_peers().contains(&s.stranger.fingerprint));
+
+        assert_eq!(client.sync(b"{}".to_vec()).await.unwrap().status, 200);
+
+        let third = Identity::generate().unwrap();
+        assert!(s.client(&third).pair(CODE, "Laptop").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn pairing_the_host_refuses_pairs_nothing() {
+        let s = setup().await;
+        s.host.open_pairing(CODE, Duration::from_secs(60)).unwrap();
+
+        let response = s.client(&s.stranger).pair(CODE, "Refused").await.unwrap();
+
+        assert_eq!(response.status, 200);
+        assert!(!s.host.paired_peers().contains(&s.stranger.fingerprint));
+    }
+
+    #[tokio::test]
+    async fn wrong_codes_close_the_window() {
+        let s = setup().await;
+        s.host.open_pairing(CODE, Duration::from_secs(60)).unwrap();
+        let client = s.client(&s.stranger);
+
+        for _ in 0..5 {
+            assert_eq!(client.pair("000000", "Phone").await.unwrap().status, 401);
+        }
+        let late = client.pair(CODE, "Phone").await;
+        assert!(late.is_err() || late.unwrap().status == 403);
+        assert!(!s.host.paired_peers().contains(&s.stranger.fingerprint));
+        assert_eq!(s.handled(), 1);
+        assert_eq!(
+            s.handled.lock().unwrap()[0].kind,
+            RequestKind::Pair {
+                device_name: String::new()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_name_the_host_cannot_take_does_not_spend_the_code() {
+        let s = setup().await;
+        s.host.open_pairing(CODE, Duration::from_secs(60)).unwrap();
+        let client = s.client(&s.stranger);
+
+        assert_eq!(client.pair(CODE, " \u{1b}\n ").await.unwrap().status, 400);
+        assert_eq!(client.pair(CODE, &"x".repeat(201)).await.unwrap().status, 413);
+        assert_eq!(client.pair(CODE, "Phone").await.unwrap().status, 200);
+        assert!(s.host.paired_peers().contains(&s.stranger.fingerprint));
+    }
+
+    #[tokio::test]
+    async fn the_name_the_app_sees_has_no_control_characters() {
+        let s = setup().await;
+        s.host.open_pairing(CODE, Duration::from_secs(60)).unwrap();
+
+        s.client(&s.stranger)
+            .pair(CODE, "Pixel\u{1b}[2K\r\u{202E}Phone")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            s.handled.lock().unwrap()[0].kind,
+            RequestKind::Pair {
+                device_name: "Pixel[2KPhone".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_revoked_device_is_cut_off_on_its_next_request() {
+        let s = setup().await;
+        let client = s.client(&s.paired);
+        assert_eq!(client.sync(b"{}".to_vec()).await.unwrap().status, 200);
+
+        s.host.revoke_peer(&s.paired.fingerprint);
+
+        assert_eq!(client.sync(b"{}".to_vec()).await.unwrap().status, 403);
+        assert!(s.client(&s.paired).sync(b"{}".to_vec()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn requests_outside_the_two_routes_are_refused() {
+        let s = setup().await;
+        let client = s.client(&s.paired);
+        let url = |path: &str| format!("{}{path}", client.base_url);
+
+        let status = |r: reqwest::Response| r.status().as_u16();
+        assert_eq!(
+            status(client.client.get(url("/api/sync/v1")).send().await.unwrap()),
+            405
+        );
+        assert_eq!(
+            status(client.client.post(url("/admin")).send().await.unwrap()),
+            404
+        );
+        let from_page = client
+            .client
+            .post(url("/api/sync/v1"))
+            .header("origin", "https://example.com")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(status(from_page), 403);
+        assert_eq!(s.handled(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_body_over_the_limit_is_refused_whatever_it_claims() {
+        let s = setup().await;
+        let client = s.client(&s.paired);
+
+        assert_eq!(client.sync(vec![b'x'; 1025]).await.unwrap().status, 413);
+
+        let chunks =
+            futures_util::stream::iter((0..8).map(|_| Ok::<_, std::io::Error>(vec![b'x'; 200])));
+        let chunked = client
+            .client
+            .post(format!("{}/api/sync/v1", client.base_url))
+            .body(reqwest::Body::wrap_stream(chunks))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(chunked.status().as_u16(), 413);
+        assert_eq!(s.handled(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_upload_that_stalls_is_given_up() {
+        use futures_util::StreamExt;
+        let s = setup().await;
+        let client = s.client(&s.paired);
+        let sent = futures_util::stream::iter([Ok::<_, std::io::Error>(b"{".to_vec())]);
+        let stalled = client
+            .client
+            .post(format!("{}/api/sync/v1", client.base_url))
+            .body(reqwest::Body::wrap_stream(
+                sent.chain(futures_util::stream::pending()),
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stalled.status().as_u16(), 408);
+        assert_eq!(s.handled(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_device_waits_no_longer_than_the_response_timeout() {
+        let s = setup_with(|c| c.response_timeout = Duration::from_millis(200)).await;
+        let response = s.client(&s.paired).sync(b"slow".to_vec()).await.unwrap();
+        assert_eq!(response.status, 503);
+    }
+
+    #[tokio::test]
+    async fn a_stopped_host_takes_no_more_connections() {
+        let s = setup().await;
+        s.host.stop().await;
+        assert!(s.client(&s.paired).sync(b"{}".to_vec()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_listener_that_comes_after_the_stop_is_let_go() {
+        let host = QueuedHost::start(config(&Identity::generate().unwrap(), &[]))
+            .await
+            .unwrap();
+        host.stop().await;
+        let kept = Arc::new(());
+        let held = kept.clone();
+        host.listen(Box::new(move |_| Arc::strong_count(&held) > 0));
+        assert_eq!(Arc::strong_count(&kept), 1);
+    }
+
+    #[tokio::test]
+    async fn a_device_paired_by_the_app_gets_in() {
+        let s = setup().await;
+        s.host
+            .allow_peer(&s.stranger.fingerprint.to_ascii_lowercase());
+        assert_eq!(
+            s.client(&s.stranger)
+                .sync(b"{}".to_vec())
+                .await
+                .unwrap()
+                .status,
+            200
+        );
+    }
+}

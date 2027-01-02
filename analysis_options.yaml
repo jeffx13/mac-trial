@@ -1,0 +1,28 @@
+include: package:flutter_lints/flutter.yaml
+
+analyzer:
+  errors:
+    unintended_html_in_doc_comment: ignore
+  exclude:
+    - rust_builder/**
+    - packages/**
+    - server/**
+    - widgetbook/**
+    # Generated files still import flutter_localizations' delegates
+    - lib/l10n/generated/**
+    - build/**
+    - android/**
+    - ios/**
+    - windows/**
+    - macos/**
+    - linux/**
+
+linter:
+  rules:
+    cancel_subscriptions: true
+    close_sinks: true
+    unnecessary_statements: true
+    test_types_in_equals: true
+    throw_in_finally: true
+    no_adjacent_strings_in_list: true
+    unawaited_futures: true

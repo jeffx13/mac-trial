@@ -1,0 +1,307 @@
+use encoding_rs::{Encoding, UTF_8};
+use epub::doc::EpubDoc;
+use regex::Regex;
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Cursor, Read, Seek};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use zip::ZipArchive;
+
+#[derive(Debug, Clone)]
+pub struct EpubChapter {
+    pub name: String,
+    pub content: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct EpubResource {
+    pub name: String,
+    pub content: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EpubNovel {
+    pub name: String,
+    pub cover: Option<Vec<u8>>,
+    pub summary: Option<String>,
+    pub author: Option<String>,
+    pub artist: Option<String>,
+    pub chapters: Vec<EpubChapter>,
+    pub images: Vec<EpubResource>,
+}
+
+pub fn parse_epub_from_path(epub_path: String, full_data: bool) -> Result<EpubNovel, String> {
+    let path = Path::new(&epub_path);
+
+    if !path.exists() {
+        return Err(format!("EPUB file not found: {}", epub_path));
+    }
+
+    let mut doc = EpubDoc::new(&epub_path).map_err(|e| format!("Failed to open EPUB: {}", e))?;
+
+    parse_epub_with_doc(&mut doc, Some(&epub_path), None, full_data)
+}
+
+pub fn parse_epub_from_bytes(epub_bytes: Vec<u8>, full_data: bool) -> Result<EpubNovel, String> {
+    let shared: std::sync::Arc<[u8]> = epub_bytes.into();
+
+    let cursor = Cursor::new(std::sync::Arc::clone(&shared));
+    let mut doc =
+        EpubDoc::from_reader(cursor).map_err(|e| format!("Failed to parse EPUB: {}", e))?;
+
+    parse_epub_with_doc(&mut doc, None, Some(shared), full_data)
+}
+
+fn parse_epub_with_doc<R: Read + Seek>(
+    doc: &mut EpubDoc<R>,
+    epub_path: Option<&str>,
+    epub_bytes: Option<std::sync::Arc<[u8]>>,
+    full_data: bool,
+) -> Result<EpubNovel, String> {
+    let name = doc
+        .mdata("title")
+        .map(|m| m.value.clone())
+        .unwrap_or_else(|| "Untitled".to_string());
+
+    let author = doc.mdata("creator").map(|m| m.value.clone());
+    let artist = doc.mdata("contributor").map(|m| m.value.clone());
+    let summary = doc.mdata("description").map(|m| m.value.clone());
+    let cover = doc.get_cover().map(|(data, _mime)| data);
+    let (chapters, images) = if full_data {
+        let spine = doc.spine.clone();
+        let toc = doc.toc.clone();
+        let mut toc_names = HashMap::new();
+        toc_names_by_spine(doc, &toc, &mut toc_names);
+        let mut last_named: Option<(String, usize)> = None;
+        let mut chapters: Vec<EpubChapter> = Vec::with_capacity(spine.len());
+        for (idx, item) in spine.iter().enumerate() {
+            let content = doc
+                .get_resource(&item.idref)
+                .map(|(bytes, _)| text_of(&bytes))
+                .unwrap_or_default();
+            let toc_name = toc_names.get(&idx).cloned();
+            let chapter_name = match toc_name {
+                Some(toc_name) => {
+                    last_named = Some((toc_name.clone(), 1));
+                    toc_name
+                }
+                None => match own_heading(&content, &name) {
+                    Some(heading) => heading,
+                    None => match last_named.as_mut() {
+                        Some((named, part)) => {
+                            *part += 1;
+                            format!("{} · {}", named, part)
+                        }
+                        None => format!("Chapter {}", idx + 1),
+                    },
+                },
+            };
+            chapters.push(EpubChapter {
+                name: chapter_name,
+                content,
+                path: item.idref.clone(),
+            });
+        }
+
+        let images = if let Some(path) = epub_path {
+            images_of_file(path).unwrap_or_default()
+        } else if let Some(bytes) = epub_bytes {
+            images_of(Cursor::new(bytes)).unwrap_or_default()
+        } else {
+            vec![]
+        };
+
+        (chapters, images)
+    } else {
+        (vec![], vec![])
+    };
+
+    Ok(EpubNovel {
+        name,
+        cover,
+        summary,
+        author,
+        artist,
+        chapters,
+        images,
+    })
+}
+
+fn images_of_file(epub_path: &str) -> Result<Vec<EpubResource>, String> {
+    images_of(fs::File::open(epub_path).map_err(|e| format!("Cannot open EPUB file: {}", e))?)
+}
+
+fn images_of<R: Read + Seek>(epub: R) -> Result<Vec<EpubResource>, String> {
+    let mut archive = ZipArchive::new(epub).map_err(|e| format!("Invalid ZIP archive: {}", e))?;
+    let mut images = Vec::new();
+
+    for i in 0..archive.len() {
+        let mut file = archive
+            .by_index(i)
+            .map_err(|e| format!("Cannot read archive entry: {}", e))?;
+
+        let name = match file.name() {
+            Ok(name) => name.into_owned(),
+            Err(_) => String::from_utf8_lossy(file.name_raw()).into_owned(),
+        };
+        let lower = name.to_ascii_lowercase();
+
+        if [".jpg", ".jpeg", ".png", ".gif", ".svg", ".webp", ".avif", ".bmp"]
+            .iter()
+            .any(|ext| lower.ends_with(ext))
+        {
+            let mut content = Vec::new();
+            file.read_to_end(&mut content)
+                .map_err(|e| format!("Cannot read image file: {}", e))?;
+
+            images.push(EpubResource { name, content });
+        }
+    }
+
+    Ok(images)
+}
+
+fn toc_names_by_spine<R: Read + Seek>(
+    doc: &EpubDoc<R>,
+    toc: &[epub::doc::NavPoint],
+    names: &mut HashMap<usize, String>,
+) {
+    for nav_point in toc {
+        let content = nav_point.content.to_string_lossy();
+        let file = content.split('#').next().unwrap_or_default();
+        let label = nav_point.label.trim();
+        if !label.is_empty() {
+            if let Some(idx) = doc.resource_uri_to_chapter(&PathBuf::from(file)) {
+                names.entry(idx).or_insert_with(|| label.to_string());
+            }
+        }
+        toc_names_by_spine(doc, &nav_point.children, names);
+    }
+}
+
+fn own_heading(content: &str, book_title: &str) -> Option<String> {
+    static PATTERNS: OnceLock<[Regex; 4]> = OnceLock::new();
+    let [heading, title, tags, spaces] = PATTERNS.get_or_init(|| {
+        [
+            Regex::new(r"(?is)<h[1-3][^>]*>(.*?)</h[1-3]>").unwrap(),
+            Regex::new(r"(?is)<title[^>]*>(.*?)</title>").unwrap(),
+            Regex::new(r"(?s)<[^>]+>").unwrap(),
+            Regex::new(r"\s+").unwrap(),
+        ]
+    });
+    for pattern in [heading, title] {
+        if let Some(found) = pattern.captures(content) {
+            let text = tags.replace_all(&found[1], " ");
+            let text = decode_entities(&spaces.replace_all(&text, " "));
+            let text = text.trim();
+            if !text.is_empty() && text.chars().count() <= 120 && text != book_title.trim() {
+                return Some(text.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn decode_entities(text: &str) -> String {
+    static NUMERIC: OnceLock<Regex> = OnceLock::new();
+    let numeric = NUMERIC.get_or_init(|| Regex::new(r"&#([xX]?)([0-9a-fA-F]+);").unwrap());
+    let text = numeric.replace_all(text, |c: &regex::Captures| {
+        let radix = if c[1].is_empty() { 10 } else { 16 };
+        u32::from_str_radix(&c[2], radix)
+            .ok()
+            .and_then(char::from_u32)
+            .map(String::from)
+            .unwrap_or_default()
+    });
+    text.replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+pub fn get_chapter_content(epub_path: String, chapter_path: String) -> Result<String, String> {
+    let mut doc = EpubDoc::new(&epub_path).map_err(|e| format!("Failed to open EPUB: {}", e))?;
+
+    let (bytes, _mime) = doc
+        .get_resource(&chapter_path)
+        .ok_or_else(|| format!("Failed to read chapter: {}", chapter_path))?;
+
+    Ok(text_of(&bytes))
+}
+
+fn text_of(bytes: &[u8]) -> String {
+    static DECLARED: OnceLock<Regex> = OnceLock::new();
+    let declared = || {
+        let head = String::from_utf8_lossy(&bytes[..bytes.len().min(200)]);
+        DECLARED
+            .get_or_init(|| Regex::new(r#"<\?xml[^>]*encoding\s*=\s*["']([^"']+)"#).unwrap())
+            .captures(&head)
+            .and_then(|c| Encoding::for_label(c[1].as_bytes()))
+            // A readable declaration rules UTF-16 out
+            .filter(|e| e.is_ascii_compatible())
+    };
+    declared().unwrap_or(UTF_8).decode(bytes).0.into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heading_is_the_sections_own_name() {
+        let html = "<body><h2>Chapter <i>One</i></h2><p>x</p></body>";
+        assert_eq!(own_heading(html, "Book").as_deref(), Some("Chapter One"));
+    }
+
+    #[test]
+    fn heading_equal_to_the_book_title_or_too_long_is_no_name() {
+        assert_eq!(own_heading("<h1> Book </h1>", "Book"), None);
+        let long = format!("<h1>{}</h1>", "a".repeat(121));
+        assert_eq!(own_heading(&long, "Book"), None);
+    }
+
+    #[test]
+    fn sections_are_read_in_the_encoding_they_are_in() {
+        let utf16 = |mark: [u8; 2], unit: fn(u16) -> [u8; 2]| {
+            let text = "<p>第一章</p>".encode_utf16().flat_map(unit);
+            mark.into_iter().chain(text).collect::<Vec<u8>>()
+        };
+        let gbk = encoding_rs::GBK.encode("<?xml version='1.0' encoding='GB2312'?><p>第一章</p>").0;
+        for bytes in [
+            "<p>第一章</p>".as_bytes().to_vec(),
+            "<?xml version='1.0' encoding='UTF-16'?><p>第一章</p>".as_bytes().to_vec(),
+            utf16([0xFF, 0xFE], u16::to_le_bytes),
+            utf16([0xFE, 0xFF], u16::to_be_bytes),
+            gbk.into_owned(),
+        ] {
+            assert!(text_of(&bytes).ends_with("<p>第一章</p>"), "{}", text_of(&bytes));
+        }
+    }
+
+    #[test]
+    fn title_is_used_without_a_heading() {
+        let html = "<head><title>Intro</title></head><p>x</p>";
+        assert_eq!(own_heading(html, "Book").as_deref(), Some("Intro"));
+    }
+
+    #[test]
+    fn entities_are_decoded_once() {
+        assert_eq!(decode_entities("a&nbsp;&lt;b&gt; &#65;&#x42; &amp;lt;"), "a <b> AB &lt;");
+    }
+
+    #[test]
+    fn own_heading_prefers_the_first_heading_and_skips_the_book_title() {
+        let html = "<title>Book</title><h2>Chapter &amp; <i>One</i></h2>";
+        assert_eq!(own_heading(html, "Other"), Some("Chapter & One".to_string()));
+        assert_eq!(own_heading("<h1>Book</h1>", "Book"), None);
+    }
+
+    #[test]
+    fn decode_entities_handles_numeric_and_named() {
+        assert_eq!(decode_entities("a&#65;&#x42;&nbsp;&lt;"), "aAB <");
+    }
+}

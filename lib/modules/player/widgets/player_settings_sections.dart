@@ -1,0 +1,420 @@
+import 'package:flutter/foundation.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:mangayomi/l10n/generated/app_localizations.dart';
+import 'package:mangayomi/models/custom_button.dart';
+import 'package:mangayomi/modules/player/providers/state_provider.dart';
+import 'package:mangayomi/modules/player/utils/player_labels.dart';
+import 'package:mangayomi/modules/player/utils/player_sleep.dart';
+import 'package:mangayomi/modules/player/utils/temporary_playback_speed.dart';
+import 'package:mangayomi/modules/player/utils/video_prefs.dart';
+import 'package:mangayomi/modules/player/widgets/settings/settings_rows.dart';
+import 'package:mangayomi/modules/player/widgets/speed_slider.dart';
+import 'package:mangayomi/modules/player/widgets/subtitle_setting_widget.dart';
+import 'package:mangayomi/modules/widgets/sleep_panel.dart';
+import 'package:mangayomi/providers/l10n_providers.dart';
+import 'package:mangayomi/utils/sleep_timer.dart';
+import 'package:mangayomi/utils/speed_text.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:media_kit_video/media_kit_video_controls/src/controls/extensions/duration.dart';
+import 'package:shiori/shiori.dart';
+
+class VideoQualitySectionWidget extends StatelessWidget {
+  final List<VideoPrefs> videoQuality;
+  final bool isLocal;
+  final String localQualityLabel;
+  final VideoPrefs? currentVideo;
+  final void Function(VideoPrefs quality) onSelect;
+  final VoidCallback onDone;
+
+  const VideoQualitySectionWidget({
+    super.key,
+    required this.videoQuality,
+    required this.isLocal,
+    required this.localQualityLabel,
+    required this.currentVideo,
+    required this.onSelect,
+    required this.onDone,
+    this.footer = const [],
+  });
+
+  final List<Widget> footer;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: ShioriSpace.s8),
+      child: Column(
+        children: [
+          ...videoQuality.map((quality) {
+            final selected =
+                currentVideo!.videoTrack!.title == quality.videoTrack!.title ||
+                isLocal;
+            return SettingsOptionRow(
+              label: isLocal ? localQualityLabel : quality.videoTrack!.title!,
+              selected: selected,
+              onTap: () {
+                if (currentVideo?.videoTrack?.id == quality.videoTrack?.id) {
+                  onDone();
+                  return;
+                }
+                onSelect(quality);
+                onDone();
+              },
+            );
+          }),
+          ...footer,
+        ],
+      ),
+    );
+  }
+}
+
+class ChaptersSectionWidget extends StatelessWidget {
+  final List<(String, int)> chapterMarks;
+  final ValueListenable<int?> currentChapterMark;
+  final void Function(int milliseconds) onSeek;
+  final VoidCallback onDone;
+
+  const ChaptersSectionWidget({
+    super.key,
+    required this.chapterMarks,
+    required this.currentChapterMark,
+    required this.onSeek,
+    required this.onDone,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<int?>(
+      valueListenable: currentChapterMark,
+      builder: (context, current, _) => Padding(
+        padding: const EdgeInsets.symmetric(vertical: ShioriSpace.s8),
+        child: Column(
+          children: [
+            for (final (index, mark) in chapterMarks.indexed)
+              SettingsOptionRow(
+                label: mark.$1,
+                hint: Duration(milliseconds: mark.$2).label(),
+                selected: current == index,
+                onTap: () {
+                  onSeek(mark.$2);
+                  onDone();
+                },
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+List<(String, Sleep?)> sleepChoices(
+  AppLocalizations l10n,
+  List<SleepStop> stops, {
+  required bool sound,
+}) => [
+  (l10n.off, null),
+  for (final minutes in const [15, 30, 45, 60])
+    (l10n.duration_minutes(minutes), Sleep.after(Duration(minutes: minutes))),
+  for (final stop in stops)
+    (
+      switch ((stop.end, stop.chapters)) {
+        (SleepEnd.file, _) => l10n.sleep_file_end,
+        (_, 1) => sound ? l10n.book_sleep_chapter_end : l10n.sleep_episode_end,
+        (_, final n) => sound ? l10n.n_chapters(n) : l10n.n_episodes(n),
+      },
+      sleepAt(stop),
+    ),
+];
+
+bool isSleepSet(Sleep? choice, Sleep? set) =>
+    choice?.end == set?.end &&
+    choice?.chapters == set?.chapters &&
+    (choice?.end != null || choice?.length == set?.length);
+
+class SleepSectionWidget extends StatelessWidget {
+  const SleepSectionWidget({
+    super.key,
+    required this.stops,
+    required this.sound,
+    required this.onSet,
+    required this.onDone,
+  });
+
+  final List<SleepStop> Function() stops;
+
+  final bool sound;
+  final ValueChanged<Sleep?> onSet;
+  final VoidCallback onDone;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: ShioriSpace.s8),
+    child: ValueListenableBuilder<Sleep?>(
+      valueListenable: playerSleep,
+      builder: (context, set, _) => Column(
+        children: [
+          for (final (name, choice) in sleepChoices(
+            context.l10n,
+            stops(),
+            sound: sound,
+          ))
+            SettingsOptionRow(
+              label: name,
+              selected: isSleepSet(choice, set),
+              onTap: () {
+                onSet(choice);
+                onDone();
+              },
+            ),
+        ],
+      ),
+    ),
+  );
+}
+
+class SpeedSectionWidget extends StatelessWidget {
+  final ValueListenable<double> playbackSpeed;
+  final ValueChanged<double> onSelect;
+  final VoidCallback onDone;
+
+  const SpeedSectionWidget({
+    super.key,
+    required this.playbackSpeed,
+    required this.onSelect,
+    required this.onDone,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: ShioriSpace.s8),
+      child: ValueListenableBuilder<double>(
+        valueListenable: playbackSpeed,
+        builder: (context, current, _) => Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final speed in speedChoices(current))
+              SettingsOptionRow(
+                label: speedText(speed),
+                selected: current == speed,
+                onTap: () {
+                  onSelect(speed);
+                  onDone();
+                },
+              ),
+            SpeedSlider(speed: current, onSelect: onSelect),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class FitSectionWidget extends StatelessWidget {
+  final ValueListenable<BoxFit> fit;
+  final ValueChanged<BoxFit> onSelect;
+  final VoidCallback onDone;
+
+  const FitSectionWidget({
+    super.key,
+    required this.fit,
+    required this.onSelect,
+    required this.onDone,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: ShioriSpace.s8),
+      child: Column(
+        children: videoFits.map((f) {
+          return ValueListenableBuilder<BoxFit>(
+            valueListenable: fit,
+            builder: (context, current, _) => SettingsOptionRow(
+              label: fitLabel(context.l10n, f),
+              selected: current == f,
+              onTap: () {
+                onSelect(f);
+                onDone();
+              },
+            ),
+          );
+        }).toList(),
+      ),
+    );
+  }
+}
+
+class ShadersSectionWidget extends StatelessWidget {
+  static const shaderModes = [
+    ("Anime4K: Mode A (Fast)", "set_anime_a"),
+    ("Anime4K: Mode B (Fast)", "set_anime_b"),
+    ("Anime4K: Mode C (Fast)", "set_anime_c"),
+    ("Anime4K: Mode A+A (Fast)", "set_anime_aa"),
+    ("Anime4K: Mode B+B (Fast)", "set_anime_bb"),
+    ("Anime4K: Mode C+A (Fast)", "set_anime_ca"),
+    ("Anime4K: Mode A (HQ)", "set_anime_hq_a"),
+    ("Anime4K: Mode B (HQ)", "set_anime_hq_b"),
+    ("Anime4K: Mode C (HQ)", "set_anime_hq_c"),
+    ("Anime4K: Mode A+A (HQ)", "set_anime_hq_aa"),
+    ("Anime4K: Mode B+B (HQ)", "set_anime_hq_bb"),
+    ("Anime4K: Mode C+A (HQ)", "set_anime_hq_ca"),
+    ("AMD FSR", "set_fsr"),
+    ("Luma Upscaling", "set_luma"),
+    ("Qualcomm Snapdragon GSR", "set_snapdragon"),
+    ("NVIDIA Image Scaling", "set_nvidia"),
+  ];
+  static const _clearShaders = "clear_anime";
+
+  final ValueListenable<String> selectedShader;
+  final void Function(String scriptMessageArg) onSelect;
+  final VoidCallback onDone;
+
+  const ShadersSectionWidget({
+    super.key,
+    required this.selectedShader,
+    required this.onSelect,
+    required this.onDone,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<String>(
+      valueListenable: selectedShader,
+      builder: (context, selected, _) => Padding(
+        padding: const EdgeInsets.symmetric(vertical: ShioriSpace.s8),
+        child: Column(
+          children: [
+            for (final mode in shaderModes)
+              SettingsOptionRow(
+                label: mode.$1,
+                selected: selected == mode.$1,
+                onTap: () {
+                  onSelect(mode.$2);
+                  onDone();
+                },
+              ),
+            SettingsOptionRow(
+              label: context.l10n.clear_shaders,
+              selected: false,
+              onTap: () {
+                onSelect(_clearShaders);
+                onDone();
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class StatsSectionWidget extends StatelessWidget {
+  static const statsPages = 5;
+
+  final void Function(String scriptBindingArg) onSelect;
+  final VoidCallback onDone;
+
+  const StatsSectionWidget({
+    super.key,
+    required this.onSelect,
+    required this.onDone,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: ShioriSpace.s8),
+      child: Column(
+        children: [
+          for (var page = 0; page <= statsPages; page++)
+            SettingsOptionRow(
+              label: page == 0
+                  ? context.l10n.stats_toggle
+                  : context.l10n.stats_page(page),
+              selected: false,
+              onTap: () {
+                onSelect(
+                  page == 0
+                      ? 'stats/display-stats-toggle'
+                      : 'stats/display-page-$page',
+                );
+                onDone();
+              },
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class CustomButtonsSectionWidget extends StatelessWidget {
+  final ValueListenable<List<CustomButton>?> customButtons;
+  final void Function(CustomButton button) onSelect;
+  final VoidCallback onDone;
+
+  const CustomButtonsSectionWidget({
+    super.key,
+    required this.customButtons,
+    required this.onSelect,
+    required this.onDone,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<List<CustomButton>?>(
+      valueListenable: customButtons,
+      builder: (context, buttons, _) => Padding(
+        padding: const EdgeInsets.symmetric(vertical: ShioriSpace.s8),
+        child: Column(
+          children: (buttons ?? []).map((btn) {
+            return SettingsOptionRow(
+              label: btn.title!,
+              selected: false,
+              onTap: () {
+                onSelect(btn);
+                onDone();
+              },
+            );
+          }).toList(),
+        ),
+      ),
+    );
+  }
+}
+
+class AppearanceSectionWidget extends ConsumerWidget {
+  final bool useLibass;
+  final bool hasSubtitleTrack;
+
+  const AppearanceSectionWidget({
+    super.key,
+    required this.useLibass,
+    required this.hasSubtitleTrack,
+  });
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final styleInUse =
+        !useLibass || ref.watch(overrideAssSubtitlesStateProvider);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (useLibass)
+          ShioriSwitchRow(
+            value: styleInUse,
+            title: context.l10n.override_ass_subtitles,
+            subtitle: context.l10n.override_ass_subtitles_info,
+            onChanged: (val) => ref
+                .read(subtitleSettingsStateProvider.notifier)
+                .setOverrideAss(val),
+          ),
+        SubtitleAppearanceWidget(
+          hasSubtitleTrack: hasSubtitleTrack,
+          inUse: styleInUse,
+        ),
+      ],
+    );
+  }
+}

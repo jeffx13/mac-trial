@@ -1,0 +1,69 @@
+import 'package:html/parser.dart' as parser;
+import 'package:http/http.dart';
+import 'package:mangayomi/models/video.dart';
+import 'package:mangayomi/services/anime_extractors/hls_master_playlist.dart';
+import 'package:mangayomi/services/http/m_client.dart';
+import 'package:mangayomi/utils/error_toast.dart';
+
+class SendvidExtractor {
+  final Client client = MClient.init(reqcopyWith: {'useDartHttpClient': true});
+  final Map<String, String> headers;
+
+  SendvidExtractor(this.headers);
+
+  Future<List<Video>> videosFromUrl(String url, {String prefix = ""}) async {
+    try {
+      final videoList = <Video>[];
+      final response = await client.get(Uri.parse(url));
+      final document = parser.parse(response.body);
+      final masterUrl = document
+          .querySelector("source#video_source")
+          ?.attributes["src"];
+
+      if (masterUrl == null) return videoList;
+
+      final masterHeaders = Map<String, String>.from(headers)
+        ..addAll({
+          "Accept": "*/*",
+          "Host": Uri.parse(masterUrl).host,
+          "Origin": "https://${Uri.parse(url).host}",
+          "Referer": "https://${Uri.parse(url).host}/",
+        });
+
+      final masterPlaylistResponse = await client.get(
+        Uri.parse(masterUrl),
+        headers: masterHeaders,
+      );
+      final masterPlaylist = masterPlaylistResponse.body;
+
+      for (final variant in parseMasterPlaylist(
+        masterPlaylist,
+        Uri.parse(masterUrl),
+      )) {
+        final quality = "Sendvid:${variant.quality}";
+        final videoUrl = variant.url;
+
+        final videoHeaders = Map<String, String>.from(headers)
+          ..addAll({
+            "Accept": "*/*",
+            "Host": Uri.parse(videoUrl).host,
+            "Origin": "https://${Uri.parse(url).host}",
+            "Referer": "https://${Uri.parse(url).host}/",
+          });
+        videoList.add(
+          Video(
+            videoUrl,
+            "$prefix - $quality",
+            videoUrl,
+            headers: videoHeaders,
+          ),
+        );
+      }
+
+      return videoList;
+    } catch (error, stackTrace) {
+      recordError(error, stack: stackTrace, source: 'sendvid_extractor');
+      return [];
+    }
+  }
+}

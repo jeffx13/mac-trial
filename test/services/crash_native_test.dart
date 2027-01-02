@@ -1,0 +1,97 @@
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:mangayomi/services/crash_native.dart';
+import 'package:mangayomi/services/crash_report.dart';
+import 'package:path/path.dart' as p;
+
+void main() {
+  late Directory directory;
+
+  setUp(() {
+    directory = Directory.systemTemp.createTempSync('native_crash');
+    CrashReports.resetForTest();
+  });
+
+  tearDown(() {
+    CrashReports.resetForTest();
+    if (directory.existsSync()) directory.deleteSync(recursive: true);
+  });
+
+  File crashFile() => File(p.join(directory.path, 'native_crash.txt'));
+
+  test('a crash the handler left becomes a report', () async {
+    crashFile().writeAsStringSync('signal 11 SIGSEGV\n/animePlayer\n');
+
+    await CrashReports.init(directory);
+    await NativeCrashHandler.init(directory);
+
+    expect(CrashReports.reports, hasLength(1));
+    final report = CrashReports.latest!;
+    expect(report.source, 'native');
+    expect(report.error, contains('SIGSEGV'));
+    expect(report.screen, '/animePlayer');
+    expect(report.stack, isNull);
+    expect(report.error, contains('no Dart stack'));
+  });
+
+  test('it is cleared once read, or every launch reports it again', () async {
+    crashFile().writeAsStringSync('signal 6 SIGABRT\n');
+
+    await CrashReports.init(directory);
+    await NativeCrashHandler.init(directory);
+    expect(crashFile().existsSync(), false);
+
+    expect(CrashReports.reports, hasLength(1));
+
+    CrashReports.resetForTest();
+    await CrashReports.init(directory);
+    await NativeCrashHandler.init(directory);
+    expect(
+      CrashReports.reports.where((r) => r.source == 'native'),
+      hasLength(1),
+    );
+  });
+
+  test('a crash with no screen recorded still reports', () async {
+    crashFile().writeAsStringSync('signal 11 SIGSEGV\n');
+
+    await CrashReports.init(directory);
+    await NativeCrashHandler.init(directory);
+
+    expect(CrashReports.latest!.screen, isNull);
+    expect(CrashReports.latest!.error, contains('SIGSEGV'));
+  });
+
+  test('an empty file is not a crash', () async {
+    crashFile().writeAsStringSync('   \n');
+
+    await CrashReports.init(directory);
+    await NativeCrashHandler.init(directory);
+
+    expect(CrashReports.reports, isEmpty);
+  });
+
+  test('no file at all is the normal case and reports nothing', () async {
+    await CrashReports.init(directory);
+    await NativeCrashHandler.init(directory);
+
+    expect(CrashReports.reports, isEmpty);
+  });
+
+  test('a crash during startup still says so', () async {
+    crashFile().writeAsStringSync('signal 11 SIGSEGV\nstartup\n');
+
+    await CrashReports.init(directory);
+    await NativeCrashHandler.init(directory);
+
+    expect(CrashReports.latest!.screen, 'startup');
+  });
+
+  test('a missing directory is survivable', () async {
+    await CrashReports.init(directory);
+    await NativeCrashHandler.init(null);
+
+    expect(CrashReports.reports, isEmpty);
+  });
+}

@@ -1,0 +1,300 @@
+import 'package:material_ui/material_ui.dart';
+import 'package:mangayomi/modules/widgets/error_state.dart';
+import 'package:shiori/shiori.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:mangayomi/models/manga.dart';
+import 'package:mangayomi/providers/reader_state_provider.dart';
+import 'package:mangayomi/modules/more/statistics/days_tab.dart';
+import 'package:mangayomi/modules/more/statistics/statistics_provider.dart';
+import 'package:mangayomi/providers/l10n_providers.dart';
+import 'package:mangayomi/utils/duration_text.dart';
+import 'package:mangayomi/utils/item_type_filters.dart';
+import 'package:mangayomi/utils/item_type_localization.dart';
+import 'package:mangayomi/utils/platform_utils.dart';
+import 'package:mangayomi/modules/main_view/providers/tv_mode_provider.dart';
+import 'package:mangayomi/modules/widgets/whole_text.dart';
+
+class StatisticsScreen extends ConsumerStatefulWidget {
+  const StatisticsScreen({super.key});
+
+  @override
+  ConsumerState<StatisticsScreen> createState() => _StatisticsScreenState();
+}
+
+class _StatisticsScreenState extends ConsumerState<StatisticsScreen>
+    with SingleTickerProviderStateMixin {
+  late TabController _tabController;
+  late final List<ItemType> _visibleTabTypes;
+
+  @override
+  void initState() {
+    super.initState();
+    _visibleTabTypes = ref.read(animeOnlyTvModeProvider)
+        ? const [ItemType.anime]
+        : visibleItemTypes(ref.read(hideItemsStateProvider));
+    _tabController = TabController(
+      length: _visibleTabTypes.length + 1,
+      vsync: this,
+    );
+  }
+
+  @override
+  void dispose() {
+    _tabController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = context.l10n;
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(l10n.statistics),
+        bottom: ShioriTabBar(
+          controller: _tabController,
+          tabs: [
+            Tab(text: l10n.stats_days),
+            for (final type in _visibleTabTypes)
+              Tab(text: type.localized(l10n)),
+          ],
+        ),
+      ),
+      body: TabBarView(
+        controller: _tabController,
+        children: [
+          const DaysTab(),
+          for (final type in _visibleTabTypes)
+            Builder(builder: (_) => _buildStatisticsTab(itemType: type)),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildStatisticsTab({required ItemType itemType}) {
+    final l10n = context.l10n;
+    final isAnime = itemType == ItemType.anime;
+    final provider = getStatisticsProvider(itemType: itemType);
+    return ref
+        .watch(provider)
+        .when(
+          loading: () => const ShioriLoading(),
+          error: (err, stack) =>
+              ErrorState(detail: err, onRetry: () => ref.invalidate(provider)),
+          data: (stats) => SingleChildScrollView(
+            padding:
+                const EdgeInsets.all(ShioriSpace.s16) +
+                pageBottomInsets(context),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _buildSectionHeader(l10n.entries),
+                _buildEntriesCard(stats),
+                const SizedBox(height: ShioriSpace.s12),
+                _buildSectionHeader(isAnime ? l10n.episodes : l10n.chapters),
+                _buildChaptersCard(stats, isAnime: isAnime),
+                const SizedBox(height: ShioriSpace.s12),
+                _buildSectionHeader(
+                  isAnime ? l10n.watching_time : l10n.reading_time,
+                ),
+                _buildTrackingTimeCard(stats, isAnime: isAnime),
+              ],
+            ),
+          ),
+        );
+  }
+
+  Widget _buildSectionHeader(String title) {
+    return ShioriSectionHeader(
+      title: title,
+      overline: true,
+      padding: const EdgeInsets.only(
+        top: ShioriSpace.s16,
+        bottom: ShioriSpace.s8,
+      ),
+    );
+  }
+
+  Widget _buildEntriesCard(StatisticsData stats) {
+    final l10n = context.l10n;
+    final share = stats.totalItems > 0
+        ? stats.completedItems / stats.totalItems * 100
+        : 0;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(ShioriSpace.s8),
+        child: _figures([
+          _buildStatisticColumn(
+            value: "${stats.totalItems}",
+            label: l10n.in_library,
+            icon: Symbols.collections_bookmark_rounded,
+          ),
+          _buildStatisticColumn(
+            value: "${stats.completedItems}",
+            label: l10n.tracker_status_completed,
+            icon: Symbols.local_library_rounded,
+          ),
+          _buildStatisticColumn(
+            value: "${share.round()}%",
+            label: l10n.completion_rate,
+            icon: Symbols.percent_rounded,
+          ),
+        ]),
+      ),
+    );
+  }
+
+  Widget _buildChaptersCard(StatisticsData stats, {required bool isAnime}) {
+    final l10n = context.l10n;
+    final total = stats.totalChapters;
+    final read = stats.readChapters;
+    final perTitle = stats.totalItems > 0 ? total / stats.totalItems : 0;
+    final readShare = total > 0 ? read / total * 100 : 0;
+    return Card(
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.all(ShioriSpace.s8),
+            child: _figures([
+              _buildStatisticColumn(
+                value: "$total",
+                label: l10n.total,
+                icon: Symbols.format_list_numbered_rounded,
+              ),
+              _buildStatisticColumn(
+                value: "$read",
+                label: isAnime ? l10n.watched_count : l10n.read_count,
+                icon: Symbols.done_all_rounded,
+              ),
+              _buildStatisticColumn(
+                value: "${total - read}",
+                label: isAnime ? l10n.unwatched : l10n.unread,
+                icon: Symbols.pending_rounded,
+              ),
+              _buildStatisticColumn(
+                value: "${stats.downloadedItems}",
+                label: l10n.downloaded,
+                icon: Symbols.download_done_rounded,
+              ),
+            ]),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(
+              ShioriSpace.s16,
+              0,
+              ShioriSpace.s16,
+              ShioriSpace.s16,
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: ShioriSpace.s12,
+              children: [
+                _line(l10n.mean_per_title, perTitle.toStringAsFixed(1)),
+                _line(
+                  isAnime ? l10n.watched_percentage : l10n.read_percentage,
+                  "${readShare.round()}%",
+                ),
+                ShioriProgressBar(value: readShare / 100),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _figures(List<Widget> columns) {
+    final perLine = MediaQuery.textScalerOf(context).scale(1) > 1.2
+        ? 2
+        : columns.length;
+    return Column(
+      children: [
+        for (var i = 0; i < columns.length; i += perLine)
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: columns.skip(i).take(perLine).toList(),
+          ),
+      ],
+    );
+  }
+
+  Widget _buildStatisticColumn({
+    required String value,
+    required String label,
+    required IconData icon,
+  }) {
+    final tokens = context.shiori;
+    return Expanded(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: ShioriSpace.s12),
+        child: Column(
+          spacing: ShioriSpace.s4,
+          children: [
+            Icon(icon, size: tokens.scaled(18), color: tokens.color.fgMuted),
+            Text(
+              value,
+              style: tokens.text.seriesTitle.copyWith(
+                color: tokens.color.fg,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+            WholeText(
+              label,
+              maxLines: 2,
+              textAlign: TextAlign.center,
+              style: tokens.caption,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _line(String label, String value) {
+    final tokens = context.shiori;
+    return Row(
+      spacing: ShioriSpace.s12,
+      children: [
+        Expanded(
+          child: Text(
+            label,
+            style: tokens.text.row.copyWith(color: tokens.color.fg),
+          ),
+        ),
+        Text(
+          value,
+          style: tokens.text.row.copyWith(
+            color: tokens.color.fg,
+            fontWeight: FontWeight.w700,
+            fontFeatures: const [FontFeature.tabularFigures()],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildTrackingTimeCard(StatisticsData stats, {required bool isAnime}) {
+    final l10n = context.l10n;
+    final averagePerTitle = stats.totalItems > 0
+        ? (stats.libraryReadingTimeSeconds / stats.totalItems).round()
+        : 0;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(ShioriSpace.s8),
+        child: _figures([
+          _buildStatisticColumn(
+            value: durationText(l10n, stats.totalReadingTimeSeconds),
+            label: l10n.total,
+            icon: isAnime
+                ? Symbols.play_circle_rounded
+                : Symbols.auto_stories_rounded,
+          ),
+          _buildStatisticColumn(
+            value: durationText(l10n, averagePerTitle),
+            label: l10n.mean_per_title,
+            icon: Symbols.timer_rounded,
+          ),
+        ]),
+      ),
+    );
+  }
+}

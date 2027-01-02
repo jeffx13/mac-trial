@@ -1,0 +1,207 @@
+import 'package:mangayomi/modules/widgets/cover_hero.dart';
+import 'package:collection/collection.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:mangayomi/modules/widgets/in_library_badge.dart';
+import 'package:shiori/shiori.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:mangayomi/eval/model/m_manga.dart';
+import 'package:mangayomi/models/manga.dart';
+import 'package:mangayomi/models/source.dart';
+import 'package:mangayomi/modules/widgets/bottom_text_widget.dart';
+import 'package:mangayomi/modules/widgets/text_lines_height.dart';
+import 'package:mangayomi/utils/tv_keys.dart';
+import 'package:mangayomi/repositories/manga_repository.dart';
+import 'package:mangayomi/services/discovery/title_match.dart';
+import 'package:mangayomi/utils/cached_network.dart';
+
+class GlobalSearchResultCard extends ConsumerStatefulWidget {
+  final MManga manga;
+  final Source source;
+
+  final double width, height;
+  final EdgeInsetsGeometry padding;
+
+  final int lines;
+  final VoidCallback onActivate;
+  final VoidCallback? onLongPress;
+
+  const GlobalSearchResultCard({
+    super.key,
+    required this.manga,
+    required this.source,
+    required this.width,
+    required this.height,
+    required this.padding,
+    required this.onActivate,
+    this.onLongPress,
+    this.lines = 2,
+  });
+
+  static const _ring = 2.0;
+
+  static Size roomFor(
+    BuildContext context,
+    Size cover,
+    EdgeInsetsGeometry around, {
+    int lines = 2,
+  }) {
+    return around.inflateSize(
+      Size(
+        cover.width + 2 * _ring,
+        cover.height +
+            2 * _ring +
+            ShioriSpace.s4 +
+            textLinesHeight(
+              context,
+              BottomTextWidget.nameStyle(context),
+              lines,
+            ),
+      ),
+    );
+  }
+
+  @override
+  ConsumerState<GlobalSearchResultCard> createState() =>
+      _GlobalSearchResultCardState();
+}
+
+final _libraryShows = StreamProvider.autoDispose
+    .family<Map<Object, List<Manga>>, ItemType>(
+      (ref, itemType) => mangaRepository
+          .watchFavorites(itemType)
+          .map((all) => groupBy(all, (m) => showIdentity(m.name))),
+    );
+
+class _GlobalSearchResultCardState extends ConsumerState<GlobalSearchResultCard>
+    with AutomaticKeepAliveClientMixin<GlobalSearchResultCard> {
+  bool _focused = false;
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    final tokens = context.shiori;
+    final found =
+        (ref.watch(_libraryShows(widget.source.itemType)).value ??
+            const {})[showIdentity(widget.manga.name?.trim())] ??
+        const <Manga>[];
+    final matched =
+        found.firstWhereOrNull(
+          (m) => m.lang == widget.source.lang && m.source == widget.source.name,
+        ) ??
+        found.firstOrNull;
+    final inLibrary = matched?.favorite ?? false;
+    final sameName = matched?.name?.trim() == widget.manga.name?.trim();
+    // Without Focus a remote can't reach the covers
+    return Focus(
+      onFocusChange: (f) {
+        setState(() => _focused = f);
+        if (f && context.mounted && Scrollable.maybeOf(context) != null) {
+          Scrollable.ensureVisible(
+            context,
+            alignment: 0.5,
+            duration: ShioriMotion.standard,
+            curve: Curves.easeOut,
+          );
+        }
+      },
+      onKeyEvent: (node, event) {
+        if (event is KeyDownEvent && tvIsSelectKey(event.logicalKey)) {
+          widget.onActivate();
+          return KeyEventResult.handled;
+        }
+        return KeyEventResult.ignored;
+      },
+      child: Padding(
+        padding: widget.padding,
+        child: AnimatedContainer(
+          duration: ShioriMotion.fast,
+          curve: Curves.easeOut,
+          transform: Matrix4.identity()
+            ..scaleByDouble(
+              _focused ? 1.06 : 1.0,
+              _focused ? 1.06 : 1.0,
+              _focused ? 1.06 : 1.0,
+              1,
+            ),
+          transformAlignment: Alignment.center,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(ShioriShape.cover),
+            border: Border.all(
+              color: _focused ? tokens.color.accentInk : Colors.transparent,
+              width: GlobalSearchResultCard._ring,
+            ),
+          ),
+          child: CoverFlight(
+            of: widget.manga.link ?? widget.manga.name,
+            image: listedCover(widget.manga, widget.source, ref),
+            builder: (context, fly, leaving) => GestureDetector(
+              onTap: () {
+                leaving();
+                widget.onActivate();
+              },
+              onLongPress: widget.onLongPress,
+              onSecondaryTap: widget.onLongPress,
+              child: SizedBox(
+                width: widget.width,
+                child: Column(
+                  children: [
+                    fly(
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(ShioriShape.cover),
+                        child: SizedBox(
+                          width: widget.width,
+                          height: widget.height,
+                          child: ColoredBox(
+                            color: tokens.color.ink2,
+                            child: Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                _cover(context, sameName ? matched : null),
+                                if (inLibrary) ...[
+                                  const ColoredBox(color: inLibraryVeil),
+                                  const PositionedDirectional(
+                                    top: ShioriSpace.s8,
+                                    start: ShioriSpace.s8,
+                                    child: InLibraryBadge(),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    BottomTextWidget(
+                      text: widget.manga.name!,
+                      isLoading: true,
+                      maxLines: widget.lines,
+                      isComfortableGrid: true,
+                      tight: true,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _cover(BuildContext context, Manga? matched) {
+    final known =
+        matched != null &&
+        (matched.customCoverImage != null || matched.coverUrl.isNotEmpty);
+    return RetriedCover(
+      known
+          ? resolveCoverImage(matched, ref)
+          : listedCover(widget.manga, widget.source, ref),
+      failed: const MissingCover(),
+      keepsLast: false,
+    );
+  }
+
+  @override
+  bool get wantKeepAlive => true;
+}

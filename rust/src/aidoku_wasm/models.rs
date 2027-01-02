@@ -1,0 +1,666 @@
+use flutter_rust_bridge::frb;
+
+use super::postcard::{PResult, PostcardReader, PostcardWriter};
+use super::store::GlobalStore;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[frb(opaque)]
+pub(crate) enum PublishingStatus {
+    Unknown = 0,
+    Ongoing = 1,
+    Completed = 2,
+    Cancelled = 3,
+    Hiatus = 4,
+}
+impl PublishingStatus {
+    pub fn from_value(v: u8) -> Self {
+        match v {
+            1 => Self::Ongoing,
+            2 => Self::Completed,
+            3 => Self::Cancelled,
+            4 => Self::Hiatus,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[frb(opaque)]
+pub(crate) enum ContentRating {
+    Unknown = 0,
+    Safe = 1,
+    Suggestive = 2,
+    Nsfw = 3,
+}
+impl ContentRating {
+    pub fn from_value(v: u8) -> Self {
+        match v {
+            1 => Self::Safe,
+            2 => Self::Suggestive,
+            3 => Self::Nsfw,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[frb(opaque)]
+pub(crate) enum Viewer {
+    Unknown = 0,
+    LeftToRight = 1,
+    RightToLeft = 2,
+    Vertical = 3,
+    Webtoon = 4,
+}
+impl Viewer {
+    pub fn from_value(v: u8) -> Self {
+        match v {
+            1 => Self::LeftToRight,
+            2 => Self::RightToLeft,
+            3 => Self::Vertical,
+            4 => Self::Webtoon,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[frb(opaque)]
+pub(crate) enum UpdateStrategy {
+    Always = 0,
+    Never = 1,
+}
+impl UpdateStrategy {
+    pub fn from_value(v: u8) -> Self {
+        match v {
+            1 => Self::Never,
+            _ => Self::Always,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+#[frb(opaque)]
+pub(crate) struct Manga {
+    pub source_key: String,
+    pub key: String,
+    pub title: String,
+    pub cover: Option<String>,
+    pub artists: Option<Vec<String>>,
+    pub authors: Option<Vec<String>>,
+    pub description: Option<String>,
+    pub url: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub status: PublishingStatusOpt,
+    pub content_rating: ContentRatingOpt,
+    pub viewer: ViewerOpt,
+    pub update_strategy: UpdateStrategyOpt,
+    pub next_update_time: Option<i64>,
+    pub chapters: Option<Vec<Chapter>>,
+}
+
+pub(crate) type PublishingStatusOpt = PublishingStatus;
+pub(crate) type ContentRatingOpt = ContentRating;
+pub(crate) type ViewerOpt = Viewer;
+pub(crate) type UpdateStrategyOpt = UpdateStrategy;
+impl Default for PublishingStatus {
+    fn default() -> Self {
+        Self::Unknown
+    }
+}
+impl Default for ContentRating {
+    fn default() -> Self {
+        Self::Unknown
+    }
+}
+impl Default for Viewer {
+    fn default() -> Self {
+        Self::Unknown
+    }
+}
+impl Default for UpdateStrategy {
+    fn default() -> Self {
+        Self::Always
+    }
+}
+
+impl Manga {
+    pub fn from_postcard(r: &mut PostcardReader) -> PResult<Self> {
+        let key = r.read_string()?;
+        let title = r.read_string()?;
+        let cover = r.read_option(|r| r.read_string())?;
+        let artists = r.read_option(|r| r.read_list(|r| r.read_string()))?;
+        let authors = r.read_option(|r| r.read_list(|r| r.read_string()))?;
+        let description = r.read_option(|r| r.read_string())?;
+        let url = r.read_option(|r| r.read_string())?;
+        let tags = r.read_option(|r| r.read_list(|r| r.read_string()))?;
+        let status = PublishingStatus::from_value(r.read_u8()?);
+        let content_rating = ContentRating::from_value(r.read_u8()?);
+        let viewer = Viewer::from_value(r.read_u8()?);
+        let update_strategy = UpdateStrategy::from_value(r.read_u8()?);
+        let next_update_time = r.read_option(|r| r.read_i64())?;
+        let chapters = r.read_option(|r| r.read_list(Chapter::from_postcard))?;
+        Ok(Manga {
+            source_key: String::new(),
+            key,
+            title,
+            cover,
+            artists,
+            authors,
+            description,
+            url,
+            tags,
+            status,
+            content_rating,
+            viewer,
+            update_strategy,
+            next_update_time,
+            chapters,
+        })
+    }
+
+    pub fn to_postcard(&self, w: &mut PostcardWriter) {
+        w.write_string(&self.key);
+        w.write_string(&self.title);
+        w.write_option(&self.cover, |w, s| w.write_string(s));
+        w.write_option(&self.artists, |w, list| {
+            w.write_list(list, |w, s| w.write_string(s))
+        });
+        w.write_option(&self.authors, |w, list| {
+            w.write_list(list, |w, s| w.write_string(s))
+        });
+        w.write_option(&self.description, |w, s| w.write_string(s));
+        w.write_option(&self.url, |w, s| w.write_string(s));
+        w.write_option(&self.tags, |w, list| {
+            w.write_list(list, |w, s| w.write_string(s))
+        });
+        w.write_u8(self.status as u8);
+        w.write_u8(self.content_rating as u8);
+        w.write_u8(self.viewer as u8);
+        w.write_u8(self.update_strategy as u8);
+        w.write_option(&self.next_update_time, |w, v| w.write_i64(*v));
+        w.write_option(&self.chapters, |w, list| {
+            w.write_list(list, |w, c| c.to_postcard(w))
+        });
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+#[frb(opaque)]
+pub(crate) struct MangaPageResult {
+    pub entries: Vec<Manga>,
+    pub has_next_page: bool,
+}
+impl MangaPageResult {
+    pub fn from_postcard(r: &mut PostcardReader) -> PResult<Self> {
+        let entries = r.read_list(Manga::from_postcard)?;
+        let has_next_page = r.read_bool()?;
+        Ok(Self {
+            entries,
+            has_next_page,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+#[frb(opaque)]
+pub(crate) struct Chapter {
+    pub key: String,
+    pub title: Option<String>,
+    pub chapter_number: Option<f32>,
+    pub volume_number: Option<f32>,
+    pub date_uploaded: Option<i64>,
+    pub scanlators: Option<Vec<String>>,
+    pub url: Option<String>,
+    pub language: Option<String>,
+    pub thumbnail: Option<String>,
+    pub locked: bool,
+}
+
+impl Chapter {
+    pub fn from_postcard(r: &mut PostcardReader) -> PResult<Self> {
+        let key = r.read_string()?;
+        let title = r.read_option(|r| r.read_string())?;
+        let chapter_number = r.read_option(|r| r.read_f32())?;
+        let volume_number = r.read_option(|r| r.read_f32())?;
+        let date_uploaded = r.read_option(|r| r.read_i64())?;
+        let scanlators = r.read_option(|r| r.read_list(|r| r.read_string()))?;
+        let url = r.read_option(|r| r.read_string())?;
+        let language = r.read_option(|r| r.read_string())?;
+        let thumbnail = r.read_option(|r| r.read_string())?;
+        let locked = r.read_bool()?;
+        Ok(Self {
+            key,
+            title,
+            chapter_number,
+            volume_number,
+            date_uploaded,
+            scanlators,
+            url,
+            language,
+            thumbnail,
+            locked,
+        })
+    }
+
+    pub fn to_postcard(&self, w: &mut PostcardWriter) {
+        w.write_string(&self.key);
+        w.write_option(&self.title, |w, s| w.write_string(s));
+        w.write_option(&self.chapter_number, |w, v| w.write_f32(*v));
+        w.write_option(&self.volume_number, |w, v| w.write_f32(*v));
+        w.write_option(&self.date_uploaded, |w, v| w.write_i64(*v));
+        w.write_option(&self.scanlators, |w, list| {
+            w.write_list(list, |w, s| w.write_string(s))
+        });
+        w.write_option(&self.url, |w, s| w.write_string(s));
+        w.write_option(&self.language, |w, s| w.write_string(s));
+        w.write_option(&self.thumbnail, |w, s| w.write_string(s));
+        w.write_bool(self.locked);
+    }
+}
+
+pub(crate) type PageContext = Vec<(String, String)>;
+
+#[derive(Debug, Clone)]
+#[frb(opaque)]
+pub(crate) enum PageContent {
+    Url {
+        url: String,
+        context: Option<PageContext>,
+    },
+    Text(String),
+    Image(Option<Vec<u8>>),
+    ZipFile {
+        url: String,
+        file_path: String,
+    },
+}
+
+impl PageContent {
+    pub fn from_postcard(r: &mut PostcardReader, store: &mut GlobalStore) -> PResult<Self> {
+        let ty = r.read_u8()?;
+        Ok(match ty {
+            0 => {
+                let url = r.read_string()?;
+                let has_context = r.read_u8()? == 1;
+                let context = if has_context {
+                    Some(r.read_map(|r| r.read_string(), |r| r.read_string())?)
+                } else {
+                    None
+                };
+                PageContent::Url { url, context }
+            }
+            1 => PageContent::Text(r.read_string()?),
+            2 => PageContent::Image(store.take_picture(r.read_i32()?)),
+            3 => {
+                let url = r.read_string()?;
+                let file_path = r.read_string()?;
+                PageContent::ZipFile { url, file_path }
+            }
+            other => {
+                return Err(super::postcard::PostcardError::InvalidOptionTag(other));
+            }
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+#[frb(opaque)]
+pub(crate) struct Page {
+    pub content: PageContent,
+}
+
+impl Page {
+    pub fn from_postcard(r: &mut PostcardReader, store: &mut GlobalStore) -> PResult<Self> {
+        let content = PageContent::from_postcard(r, store)?;
+        let _thumbnail = r.read_option(|r| r.read_string())?;
+        let _has_description = r.read_bool()?;
+        let _description = r.read_option(|r| r.read_string())?;
+        Ok(Self { content })
+    }
+}
+
+#[derive(Debug, Clone)]
+#[frb(opaque)]
+pub(crate) struct SortDefault {
+    pub index: i64,
+    pub ascending: bool,
+}
+impl SortDefault {
+    pub fn from_postcard(r: &mut PostcardReader) -> PResult<Self> {
+        let index = r.read_i64()?;
+        let ascending = r.read_option(|r| r.read_bool())?.unwrap_or(false);
+        Ok(Self { index, ascending })
+    }
+}
+
+#[derive(Debug, Clone)]
+#[frb(opaque)]
+pub(crate) struct SelectFilterCfg {
+    pub options: Vec<String>,
+    pub ids: Option<Vec<String>>,
+    pub default_value: Option<String>,
+}
+impl SelectFilterCfg {
+    pub fn from_postcard(r: &mut PostcardReader) -> PResult<Self> {
+        let _is_genre = r.read_option(|r| r.read_bool())?;
+        let _uses_tag_style = r.read_option(|r| r.read_bool())?;
+        let options = r.read_list(|r| r.read_string())?;
+        let ids = r.read_option(|r| r.read_list(|r| r.read_string()))?;
+        let default_value = r.read_option(|r| r.read_string())?;
+        Ok(Self {
+            options,
+            ids,
+            default_value,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+#[frb(opaque)]
+pub(crate) struct MultiSelectFilterCfg {
+    pub can_exclude: bool,
+    pub options: Vec<String>,
+    pub ids: Option<Vec<String>>,
+    pub default_included: Option<Vec<String>>,
+    pub default_excluded: Option<Vec<String>>,
+}
+impl MultiSelectFilterCfg {
+    pub fn from_postcard(r: &mut PostcardReader) -> PResult<Self> {
+        let _is_genre = r.read_option(|r| r.read_bool())?;
+        let can_exclude = r.read_option(|r| r.read_bool())?.unwrap_or(false);
+        let _uses_tag_style = r.read_option(|r| r.read_bool())?;
+        let options = r.read_list(|r| r.read_string())?;
+        let ids = r.read_option(|r| r.read_list(|r| r.read_string()))?;
+        let default_included = r.read_option(|r| r.read_list(|r| r.read_string()))?;
+        let default_excluded = r.read_option(|r| r.read_list(|r| r.read_string()))?;
+        Ok(Self {
+            can_exclude,
+            options,
+            ids,
+            default_included,
+            default_excluded,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+#[frb(opaque)]
+pub(crate) enum FilterTypeConfig {
+    Text,
+    Sort {
+        options: Vec<String>,
+        default_value: Option<SortDefault>,
+    },
+    Check {
+        name: Option<String>,
+        can_exclude: bool,
+        default_value: Option<bool>,
+    },
+    Select(SelectFilterCfg),
+    MultiSelect(MultiSelectFilterCfg),
+    Note(String),
+    Range,
+}
+
+#[derive(Debug, Clone)]
+#[frb(opaque)]
+pub(crate) struct Filter {
+    pub id: String,
+    pub title: Option<String>,
+    pub config: FilterTypeConfig,
+}
+
+impl Filter {
+    pub fn from_postcard(r: &mut PostcardReader) -> PResult<Self> {
+        let id = r.read_option(|r| r.read_string())?;
+        let title = r.read_option(|r| r.read_string())?;
+        let _hide_from_header = r.read_option(|r| r.read_bool())?;
+        let ty = r.read_string()?;
+        let config = match ty.as_str() {
+            "text" => {
+                let _placeholder = r.read_option(|r| r.read_string())?;
+                FilterTypeConfig::Text
+            }
+            "sort" => {
+                let _can_ascend = r.read_option(|r| r.read_bool())?;
+                let options = r.read_list(|r| r.read_string())?;
+                let default_value = r.read_option(SortDefault::from_postcard)?;
+                FilterTypeConfig::Sort {
+                    options,
+                    default_value,
+                }
+            }
+            "check" => {
+                let name = r.read_option(|r| r.read_string())?;
+                let can_exclude = r.read_option(|r| r.read_bool())?.unwrap_or(false);
+                let default_value = r.read_option(|r| r.read_bool())?;
+                FilterTypeConfig::Check {
+                    name,
+                    can_exclude,
+                    default_value,
+                }
+            }
+            "select" => FilterTypeConfig::Select(SelectFilterCfg::from_postcard(r)?),
+            "multi-select" => {
+                FilterTypeConfig::MultiSelect(MultiSelectFilterCfg::from_postcard(r)?)
+            }
+            "note" => FilterTypeConfig::Note(r.read_string()?),
+            "range" => {
+                let _min = r.read_option(|r| r.read_f32())?;
+                let _max = r.read_option(|r| r.read_f32())?;
+                let _decimal = r.read_option(|r| r.read_bool())?;
+                FilterTypeConfig::Range
+            }
+            _ => FilterTypeConfig::Text,
+        };
+        let id = id.or_else(|| title.clone()).unwrap_or(ty);
+        Ok(Self {
+            id,
+            title,
+            config,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+#[frb(opaque)]
+pub(crate) struct SortFilterValue {
+    pub id: String,
+    pub index: i32,
+    pub ascending: bool,
+}
+
+#[derive(Debug, Clone)]
+#[frb(opaque)]
+pub(crate) enum FilterValue {
+    Text {
+        id: String,
+        value: String,
+    },
+    Sort(SortFilterValue),
+    Check {
+        id: String,
+        value: i64,
+    },
+    Select {
+        id: String,
+        value: String,
+    },
+    MultiSelect {
+        id: String,
+        included: Vec<String>,
+        excluded: Vec<String>,
+    },
+    Range {
+        id: String,
+        from: Option<f32>,
+        to: Option<f32>,
+    },
+}
+
+impl FilterValue {
+    pub fn to_postcard(&self, w: &mut PostcardWriter) {
+        match self {
+            FilterValue::Text { id, value } => {
+                w.write_u8(0);
+                w.write_string(id);
+                w.write_string(value);
+            }
+            FilterValue::Sort(v) => {
+                w.write_u8(1);
+                w.write_string(&v.id);
+                w.write_i32(v.index);
+                w.write_bool(v.ascending);
+            }
+            FilterValue::Check { id, value } => {
+                w.write_u8(2);
+                w.write_string(id);
+                w.write_i64(*value);
+            }
+            FilterValue::Select { id, value } => {
+                w.write_u8(3);
+                w.write_string(id);
+                w.write_string(value);
+            }
+            FilterValue::MultiSelect {
+                id,
+                included,
+                excluded,
+            } => {
+                w.write_u8(4);
+                w.write_string(id);
+                w.write_list(included, |w, s| w.write_string(s));
+                w.write_list(excluded, |w, s| w.write_string(s));
+            }
+            FilterValue::Range { id, from, to } => {
+                w.write_u8(5);
+                w.write_string(id);
+                w.write_option(from, |w, v| w.write_f32(*v));
+                w.write_option(to, |w, v| w.write_f32(*v));
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[frb(opaque)]
+pub(crate) enum ListingKind {
+    Default = 0,
+    List = 1,
+}
+impl ListingKind {
+    pub fn from_value(v: u8) -> Self {
+        match v {
+            1 => Self::List,
+            _ => Self::Default,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+#[frb(opaque)]
+pub(crate) struct Listing {
+    pub id: String,
+    pub name: String,
+    pub kind: ListingKind,
+}
+impl Listing {
+    pub fn from_postcard(r: &mut PostcardReader) -> PResult<Self> {
+        let id = r.read_string()?;
+        let name = r.read_string()?;
+        let kind = ListingKind::from_value(r.read_u8()?);
+        Ok(Self { id, name, kind })
+    }
+    pub fn to_postcard(&self, w: &mut PostcardWriter) {
+        w.write_string(&self.id);
+        w.write_string(&self.name);
+        w.write_u8(self.kind as u8);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AidokuPicture {
+    pub status_code: u16,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub file: Vec<u8>,
+}
+impl AidokuPicture {
+    pub(crate) fn to_postcard(&self, w: &mut PostcardWriter, image: i32) {
+        w.write_u16(self.status_code);
+        w.write_map(&[], |w, k: &String| w.write_string(k), |w, v: &String| w.write_string(v));
+        w.write_option(&Some(&self.url), |w, url| w.write_string(url));
+        w.write_map(&self.headers, |w, k| w.write_string(k), |w, v| w.write_string(v));
+        w.write_i32(image);
+    }
+}
+
+#[derive(Debug, Clone)]
+#[frb(opaque)]
+pub(crate) enum SourceError {
+    MissingResult,
+    Unimplemented,
+    Network(Option<String>),
+    Message(String),
+    Html,
+    Js(Option<String>),
+    Canvas,
+    Utf8,
+    JsonParse,
+    Deserialize,
+}
+
+impl SourceError {
+    pub fn from_code(code: i32, message: Option<String>) -> Self {
+        match code {
+            -2 => Self::Unimplemented,
+            -3 => Self::Network(message.filter(|m| !m.is_empty())),
+            -4 => Self::Html,
+            -5 => Self::Js(message.filter(|m| !m.is_empty())),
+            -6 => Self::Canvas,
+            -7 => Self::Utf8,
+            -8 => Self::JsonParse,
+            -9 => Self::Deserialize,
+            _ => match message {
+                Some(m) if !m.is_empty() => Self::Message(m),
+                _ => Self::MissingResult,
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for SourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingResult => write!(f, "SourceError: missing result"),
+            Self::Unimplemented => write!(f, "SourceError: unimplemented"),
+            Self::Network(None) => write!(f, "SourceError: network error"),
+            Self::Network(Some(m)) => write!(f, "SourceError: network error: {m}"),
+            Self::Message(m) => write!(f, "SourceError: {m}"),
+            Self::Html => write!(f, "SourceError: HTML parse/query error"),
+            Self::Js(None) => write!(f, "SourceError: JavaScript evaluation error"),
+            Self::Js(Some(m)) => write!(f, "SourceError: JavaScript evaluation error: {m}"),
+            Self::Canvas => write!(f, "SourceError: canvas error"),
+            Self::Utf8 => write!(f, "SourceError: UTF-8 encoding error"),
+            Self::JsonParse => write!(f, "SourceError: JSON parse error"),
+            Self::Deserialize => write!(f, "SourceError: deserialization error"),
+        }
+    }
+}
+impl std::error::Error for SourceError {}
+
+#[cfg(test)]
+mod source_error_tests {
+    use super::SourceError;
+
+    #[test]
+    fn network_and_js_errors_carry_their_cause() {
+        let net = SourceError::from_code(-3, Some("example.org: timed out".into()));
+        assert_eq!(net.to_string(), "SourceError: network error: example.org: timed out");
+        assert_eq!(SourceError::from_code(-3, None).to_string(), "SourceError: network error");
+        let js = SourceError::from_code(-5, Some("boom".into()));
+        assert_eq!(js.to_string(), "SourceError: JavaScript evaluation error: boom");
+        assert_eq!(SourceError::from_code(-1, Some("boom".into())).to_string(), "SourceError: boom");
+    }
+}

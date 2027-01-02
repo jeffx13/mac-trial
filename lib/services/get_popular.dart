@@ -1,0 +1,27 @@
+import 'package:mangayomi/eval/model/m_pages.dart';
+import 'package:mangayomi/models/source.dart';
+import 'package:mangayomi/providers/browse_state_provider.dart';
+import 'package:mangayomi/services/source_workers.dart';
+import 'package:mangayomi/services/source_failure.dart';
+import 'package:riverpod_annotation/riverpod_annotation.dart';
+part 'get_popular.g.dart';
+
+@riverpod
+Future<MPages?> getPopular(
+  Ref ref, {
+  required Source source,
+  required int page,
+}) async {
+  final proxyServer = ref.read(androidProxyServerStateProvider);
+  return explainingSourceFailures(
+    () => sourceWorkers.getPopular(
+      source: source,
+      page: page,
+      proxyServer: proxyServer,
+    ),
+    nothing: (pages) => pages?.list.isEmpty ?? true,
+    // LNReader reads error pages as empty, and past page 1 empty ends a list
+    errorFails:
+        page == 1 && source.sourceCodeLanguage == SourceCodeLanguage.lnreader,
+  );
+}

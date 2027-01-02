@@ -1,0 +1,84 @@
+import 'package:mangayomi/services/local_books/opened_files.dart';
+import 'package:mangayomi/utils/platform_utils.dart';
+import 'package:media_kit/media_kit.dart';
+
+/// media_kit's URI parser drops the host of a Windows UNC path
+Media playbackMedia(
+  String resource, {
+  required bool isLocal,
+  Map<String, String>? httpHeaders,
+  Duration? start,
+  bool? windows,
+}) {
+  // Android opens these addresses only through media_kit's Media
+  if (!isLocal || isLentFilm(resource)) {
+    return Media(resource, httpHeaders: httpHeaders, start: start);
+  }
+
+  return _LocalFileMedia(
+    resource,
+    httpHeaders: httpHeaders,
+    start: start,
+    windows: windows ?? isWindows,
+  );
+}
+
+String localFileUri(String resource, {required bool windows}) {
+  final uri = Uri.tryParse(resource);
+  if (uri != null && uri.isScheme('file')) return uri.toString();
+  return Uri.file(resource, windows: windows).toString();
+}
+
+class _LocalFileMedia implements Media {
+  _LocalFileMedia(
+    String resource, {
+    this.httpHeaders,
+    this.start,
+    this.end,
+    this.extras,
+    required bool windows,
+  }) : uri = localFileUri(resource, windows: windows);
+
+  @override
+  final String uri;
+
+  @override
+  final Map<String, dynamic>? extras;
+
+  @override
+  final Map<String, String>? httpHeaders;
+
+  @override
+  final Duration? start;
+
+  @override
+  final Duration? end;
+
+  @override
+  Media copyWith({
+    String? uri,
+    Map<String, dynamic>? extras,
+    Map<String, String>? httpHeaders,
+    Duration? start,
+    Duration? end,
+  }) {
+    return _LocalFileMedia(
+      uri ?? this.uri,
+      extras: extras ?? this.extras,
+      httpHeaders: httpHeaders ?? this.httpHeaders,
+      start: start ?? this.start,
+      end: end ?? this.end,
+      windows: false,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) => other is Media && other.uri == uri;
+
+  @override
+  int get hashCode => uri.hashCode;
+
+  @override
+  String toString() =>
+      'Media($uri, extras: $extras, httpHeaders: $httpHeaders, start: $start, end: $end)';
+}

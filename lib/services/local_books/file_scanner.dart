@@ -1,0 +1,275 @@
+import 'dart:async';
+
+import 'package:mangayomi/models/chapter.dart';
+import 'package:mangayomi/models/manga.dart';
+import 'package:mangayomi/models/settings.dart';
+import 'package:mangayomi/repositories/manga_repository.dart';
+import 'package:mangayomi/services/local_books/folder_rules.dart';
+import 'package:mangayomi/services/local_books/local_directory_access.dart';
+import 'package:mangayomi/services/local_books/local_folder_edits.dart';
+import 'package:mangayomi/services/local_books/local_folder_providers.dart';
+import 'package:mangayomi/services/local_books/local_folders.dart';
+import 'package:mangayomi/services/local_books/local_identity.dart';
+import 'package:mangayomi/services/local_books/open_rules.dart'
+    show DownloadResult;
+import 'package:mangayomi/services/local_books/scan_downloads.dart';
+import 'package:mangayomi/services/local_books/scan_folder.dart';
+import 'package:mangayomi/services/local_books/scan_report.dart';
+import 'package:mangayomi/services/local_books/scan_rules.dart';
+import 'package:mangayomi/services/local_books/scan_run.dart';
+import 'package:mangayomi/services/local_books/scan_titles.dart';
+import 'package:mangayomi/services/local_books/unreadable_books.dart';
+import 'package:mangayomi/utils/localized_message.dart';
+import 'package:mangayomi/utils/log/logger.dart';
+import 'package:mangayomi/utils/toast.dart';
+import 'package:path/path.dart' as p;
+import 'package:riverpod_annotation/riverpod_annotation.dart';
+import 'package:shiori/shiori.dart';
+part 'file_scanner.g.dart';
+
+/// Answers whether it told the user something
+@Riverpod(keepAlive: true)
+Future<bool> Function({bool asked}) localScan(Ref ref) =>
+    ({bool asked = false}) => scanLocalFolders(ref, asked: asked);
+
+final _gate = ScanGate<bool>();
+
+bool _askedNext = false;
+
+@Riverpod(keepAlive: true)
+class LocalScanReportState extends _$LocalScanReportState {
+  @override
+  LocalScanReport build() => const LocalScanReport();
+
+  void set(LocalScanReport report) => state = report;
+}
+
+final _misses = ScanMisses();
+
+var _lastMissing = <String>{};
+
+final _toldLost = <String>{};
+
+final _downloads = ScanDownloads();
+final _books = UnreadableBooks();
+
+Future<bool> scanLocalFolders(Ref ref, {bool asked = false}) {
+  if (asked) _askedNext = true;
+  return _gate.run(() {
+    final report = _askedNext;
+    _askedNext = false;
+    return _scanAll(ref, report);
+  });
+}
+
+Future<bool> _scanAll(Ref ref, bool asked) async {
+  _downloads.forget();
+  if (asked) _books.forget();
+  final run = ScanRun(
+    ref,
+    downloads: _downloads,
+    books: _books,
+    lastMissing: _lastMissing,
+    asked: asked,
+  );
+  try {
+    final defaultFolder = await getDefaultLocalFolder();
+    final customFolders = ref.read(localFoldersStateProvider);
+    final localFolders = [?defaultFolder, ...customFolders];
+    final saved = await SavedTitles.load(localFolders);
+    final listings = <LocalFolder, (FolderReach, ListedFolder?)>{};
+    for (final folder in localFolders) {
+      final listing = listings[folder] = await _guarded(
+        folder,
+        () => listFolder(run, folder, localFolders),
+        orElse: (FolderReach.cantReach, null),
+      );
+      if (listing.$1 == FolderReach.reachable) {
+        run.reachable.add(_nameOf(folder));
+      }
+      if (listing.$2 case final listed?) {
+        run.ahead[listed.folder.path] = listed.paths;
+      }
+    }
+    for (final folder in localFolders) {
+      final name = _nameOf(folder);
+      var (reach, found) = listings[folder]!;
+      if (found != null) {
+        final read = await _guarded(folder, () async {
+          await scanFolder(run, found, saved);
+          return true;
+        }, orElse: false);
+        if (!read) {
+          run.reachable.remove(name);
+          reach = FolderReach.cantReach;
+        }
+      }
+      run.folders.add(FolderReport(name, reach, run.titleCounts[name] ?? 0));
+    }
+    final (missingIds, unlistedIds) = await _settleMissing(run, saved);
+    ref
+        .read(localScanReportStateProvider.notifier)
+        .set(
+          LocalScanReport(
+            folders: run.folders,
+            unreadable: run.unreadable,
+            missingIds: missingIds,
+            elsewhereIds: {
+              for (final id in missingIds)
+                if (saved.chaptersByManga[id]?.every(
+                      (c) => c.fileStamp == null,
+                    ) ??
+                    true)
+                  id,
+            },
+            unlistedIds: {...unlistedIds, ...saved.shadowed},
+          ),
+        );
+    unawaited(_downloads.fetch(() => unawaited(scanLocalFolders(ref))));
+    if (run.syncedMeanwhile) unawaited(scanLocalFolders(ref));
+    return _tell(run, asked: asked);
+  } catch (e, st) {
+    AppLogger.log('[local] scan failed: $e\n$st', logLevel: LogLevel.error);
+    if (asked) botToast(localizedMessage((l) => l.local_scan_failed('$e')));
+    return asked;
+  }
+}
+
+String _nameOf(LocalFolder folder) =>
+    folder.name?.trim() ?? p.basename(folder.path ?? '');
+
+Future<T> _guarded<T>(
+  LocalFolder folder,
+  Future<T> Function() scan, {
+  required T orElse,
+}) async {
+  try {
+    return await scan();
+  } catch (e, st) {
+    AppLogger.log(
+      '[local] scan of ${folder.path} failed: $e\n$st',
+      logLevel: LogLevel.error,
+    );
+    return orElse;
+  }
+}
+
+/// One message for all, a later one would take the place of the first
+bool _tell(ScanRun run, {required bool asked}) {
+  List<String> named(FolderReach reach) => [
+    for (final folder in run.folders)
+      if (folder.reach == reach && folder.name != ownFolderName) folder.name,
+  ];
+  String names(List<String> all) => all.take(3).join(', ');
+  final lost = [
+    for (final name in named(FolderReach.accessLost))
+      if (_toldLost.add(name) || asked) name,
+  ];
+  final cantReach = named(FolderReach.cantReach);
+  final waiting = run.unreadable
+      .where((u) => u.reason == UnreadableReason.notDownloaded)
+      .length;
+  final unreadable = [
+    for (final u in run.unreadable)
+      if (u.reason == UnreadableReason.cantRead) p.basename(u.path),
+  ];
+  final lines = [
+    if (lost.isNotEmpty)
+      localizedMessage((l) => l.local_folder_unreachable(names(lost))),
+    ?run.saveTrouble,
+    if (asked) ...[
+      if (cantReach.isNotEmpty)
+        localizedMessage((l) => l.local_folders_unreachable(names(cantReach))),
+      if (unreadable.isNotEmpty)
+        localizedMessage((l) => l.local_books_unreadable(names(unreadable))),
+      if (run.badDetails.isNotEmpty)
+        localizedMessage(
+          (l) => l.error_reading_metadata(names(run.badDetails)),
+        ),
+      ?run.coverTrouble,
+      if (waiting > 0) localizedMessage((l) => l.local_icloud_waiting(waiting)),
+    ],
+  ];
+  if (lines.isEmpty) return false;
+  botToast(
+    lines.join('\n'),
+    maxLines: 12,
+    tone:
+        run.badDetails.isNotEmpty ||
+            run.coverTrouble != null ||
+            run.saveTrouble != null
+        ? ShioriToastTone.error
+        : null,
+  );
+  return true;
+}
+
+Future<(Set<int>, Set<int>)> _settleMissing(
+  ScanRun run,
+  SavedTitles saved,
+) async {
+  final missing = missingTitles(
+    titles: saved.mangas.keys,
+    reachable: run.reachable,
+    seen: run.seen,
+    unsure: run.unsure,
+  );
+  final gone = _misses.record(missed: missing, seen: run.seen);
+  _lastMissing = missing;
+  final wipe = <Manga>[];
+  final unlisted = <int>{};
+  for (final link in gone) {
+    final manga = saved.mangas[link];
+    if (manga == null || manga.favorite == true) continue;
+    final read = titleHasProgress(
+      manga,
+      saved.chaptersByManga[manga.id] ?? const <Chapter>[],
+    );
+    if (read) {
+      unlisted.add(manga.id!);
+    } else {
+      wipe.add(manga);
+    }
+  }
+  if (wipe.isNotEmpty) await mangaRepository.wipeMangas(wipe);
+  final wiped = {for (final m in wipe) m.id};
+  return (
+    {
+      for (final link in missing)
+        if (saved.mangas[link]?.id case final id?)
+          if (!wiped.contains(id)) id,
+    },
+    unlisted,
+  );
+}
+
+@riverpod
+Future<void> downloadLocalTitle(Ref ref, String link) async {
+  final keepAlive = ref.keepAlive();
+  try {
+    String same(String path) =>
+        comparablePath(path, ignoreCase: foldersIgnoreCase);
+    final path = same(await resolveLocalArchivePath(link));
+    final waiting = [
+      for (final f in LocalDirectoryAccess.notDownloaded)
+        if (same(f) == path || p.isWithin(path, same(f))) f,
+    ];
+    if (waiting.isNotEmpty) {
+      botToast(localizedMessage((l) => l.downloading_file));
+      final results = await Future.wait(
+        waiting.map(LocalDirectoryAccess.download),
+      );
+      if (results.contains(DownloadResult.timedOut)) {
+        botToast(localizedMessage((l) => l.book_still_downloading));
+      } else if (results.contains(DownloadResult.failed)) {
+        botToast(
+          localizedMessage((l) => l.local_icloud_download_failed),
+          tone: ShioriToastTone.error,
+        );
+      }
+    }
+    await scanLocalFolders(ref);
+  } finally {
+    keepAlive.close();
+  }
+}

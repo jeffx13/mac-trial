@@ -1,0 +1,530 @@
+//! wasmi types aren't Send, so each source gets its own thread
+
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use flutter_rust_bridge::DartFnFuture;
+
+pub use crate::aidoku_wasm::host_canvas::{
+    AidokuDrawing, AidokuFont, AidokuMark, AidokuPathStep, AidokuShape,
+};
+pub use crate::aidoku_wasm::host_js::{
+    AidokuCookie, AidokuJsAction, AidokuJsRequest, AidokuJsResponse,
+};
+pub use crate::aidoku_wasm::host_net::{AidokuNetRequest, AidokuNetResponse};
+pub use crate::aidoku_wasm::interpreter::AidokuSourceFeatures;
+use crate::aidoku_wasm::interpreter::{AidokuInterpreter, Handlers};
+pub use crate::aidoku_wasm::models::AidokuPicture;
+use crate::aidoku_wasm::models::*;
+
+type Job = Box<dyn FnOnce(&mut AidokuInterpreter) + Send>;
+
+const RUN_TIMEOUT: Duration = Duration::from_secs(120);
+
+pub struct AidokuSource {
+    tx: Mutex<Option<Sender<Job>>>,
+}
+
+impl AidokuSource {
+    pub async fn create(
+        wasm_bytes: Vec<u8>,
+        source_key: String,
+        request_handler: impl Fn(AidokuNetRequest) -> DartFnFuture<AidokuNetResponse>
+            + Send
+            + Sync
+            + 'static,
+        print_handler: impl Fn(String) -> DartFnFuture<()> + Send + Sync + 'static,
+        js_handler: impl Fn(AidokuJsRequest) -> DartFnFuture<AidokuJsResponse>
+            + Send
+            + Sync
+            + 'static,
+        draw_handler: impl Fn(AidokuDrawing) -> DartFnFuture<Vec<u8>> + Send + Sync + 'static,
+    ) -> Result<AidokuSource, String> {
+        let tokio_handle = tokio::runtime::Handle::current();
+        let (init_tx, init_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+
+        let print_handler = Arc::new(print_handler);
+
+        std::thread::Builder::new()
+            .name(format!("aidoku-{source_key}"))
+            .spawn(move || {
+                let prints_h = print_handler.clone();
+                let prints_rt = tokio_handle.clone();
+                let print = Box::new(move |msg: String| {
+                    prints_rt.spawn(prints_h(msg));
+                });
+
+                let defaults_h = print_handler.clone();
+                let defaults_rt = tokio_handle.clone();
+                let defaults = Box::new(move |msg: String| {
+                    defaults_rt.block_on(defaults_h(msg));
+                });
+
+                let handlers = Handlers {
+                    net: Arc::new(request_handler),
+                    js: Arc::new(js_handler),
+                    draw: Arc::new(draw_handler),
+                    print,
+                    defaults,
+                };
+                let result =
+                    AidokuInterpreter::create(&wasm_bytes, source_key, handlers, tokio_handle);
+
+                let mut interpreter = match result {
+                    Ok(i) => {
+                        let _ = init_tx.send(Ok(()));
+                        i
+                    }
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e.to_string()));
+                        return;
+                    }
+                };
+
+                while let Ok(job) = rx.recv() {
+                    job(&mut interpreter);
+                }
+            })
+            .map_err(|e| e.to_string())?;
+
+        tokio::time::timeout(RUN_TIMEOUT, init_rx)
+            .await
+            .map_err(|_| "extension timed out".to_string())?
+            .map_err(|_| "aidoku engine thread panicked during init".to_string())??;
+
+        Ok(AidokuSource {
+            tx: Mutex::new(Some(tx)),
+        })
+    }
+
+    async fn run<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut AidokuInterpreter) -> T + Send + 'static,
+    ) -> Result<T, String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let sender = self
+            .tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| "aidoku engine thread is no longer running".to_string())?;
+        sender
+            .send(Box::new(move |interp| {
+                // A panic in a host import must not kill the thread
+                let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(interp)))
+                    .map_err(|_| "the extension crashed".to_string());
+                let _ = tx.send(out);
+            }))
+            .map_err(|_| "aidoku engine thread is no longer running".to_string())?;
+        tokio::time::timeout(RUN_TIMEOUT, rx)
+            .await
+            .map_err(|_| "extension timed out".to_string())?
+            .map_err(|_| "aidoku engine thread dropped the response".to_string())?
+    }
+
+    pub async fn features(&self) -> AidokuSourceFeatures {
+        self.run(|i| i.features).await.unwrap_or_default()
+    }
+
+    pub async fn get_manga_list(
+        &self,
+        listing_id: String,
+        listing_name: String,
+        page: i32,
+    ) -> Result<AidokuMangaPage, String> {
+        self.run(move |i| {
+            let listing = Listing {
+                id: listing_id,
+                name: listing_name,
+                kind: ListingKind::Default,
+            };
+            i.get_manga_list(&listing, page)
+        })
+        .await?
+        .map(Into::into)
+        .map_err(|e| e.to_string())
+    }
+
+    pub async fn search_manga_list(
+        &self,
+        query: Option<String>,
+        page: i32,
+        filters: Vec<AidokuFilterValue>,
+    ) -> Result<AidokuMangaPage, String> {
+        self.run(move |i| {
+            let fv: Vec<FilterValue> = filters.into_iter().map(Into::into).collect();
+            i.get_search_manga_list(query.as_deref(), page, &fv)
+        })
+        .await?
+        .map(Into::into)
+        .map_err(|e| e.to_string())
+    }
+
+    pub async fn get_manga_update(
+        &self,
+        manga: AidokuManga,
+        needs_details: bool,
+        needs_chapters: bool,
+    ) -> Result<AidokuManga, String> {
+        self.run(move |i| i.get_manga_update(&manga.into(), needs_details, needs_chapters))
+            .await?
+            .map(Into::into)
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn get_page_list(
+        &self,
+        manga: AidokuManga,
+        chapter: AidokuChapter,
+    ) -> Result<Vec<AidokuPage>, String> {
+        self.run(move |i| i.get_page_list(&manga.into(), &chapter.into()))
+            .await?
+            .map(|pages| pages.into_iter().map(Into::into).collect())
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn get_filters(&self) -> Result<Vec<AidokuFilter>, String> {
+        self.run(|i| i.get_filters())
+            .await?
+            .map(|f| f.into_iter().map(Into::into).collect())
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn get_listings(&self) -> Result<Vec<AidokuListing>, String> {
+        self.run(|i| i.get_listings())
+            .await?
+            .map(|l| l.into_iter().map(Into::into).collect())
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn get_image_request(
+        &self,
+        url: String,
+        context: Option<Vec<(String, String)>>,
+    ) -> Result<Option<AidokuNetRequest>, String> {
+        self.run(move |i| i.get_image_request(&url, context.as_deref()))
+            .await?
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn process_page_image(
+        &self,
+        picture: AidokuPicture,
+        context: Option<Vec<(String, String)>>,
+    ) -> Result<Vec<u8>, String> {
+        self.run(move |i| i.process_page_image(picture, context.as_deref()))
+            .await?
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn process_cover_image(&self, picture: AidokuPicture) -> Result<Vec<u8>, String> {
+        self.run(move |i| i.process_cover_image(picture))
+            .await?
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn dispose(&self) {
+        let _ = self.run(|i| i.dispose()).await;
+        self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AidokuManga {
+    pub source_key: String,
+    pub key: String,
+    pub title: String,
+    pub cover: Option<String>,
+    pub artists: Option<Vec<String>>,
+    pub authors: Option<Vec<String>>,
+    pub description: Option<String>,
+    pub url: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub status: u8,
+    pub content_rating: u8,
+    pub viewer: u8,
+    pub update_strategy: u8,
+    pub next_update_time: Option<i64>,
+    pub chapters: Option<Vec<AidokuChapter>>,
+}
+impl From<Manga> for AidokuManga {
+    fn from(m: Manga) -> Self {
+        Self {
+            source_key: m.source_key,
+            key: m.key,
+            title: m.title,
+            cover: m.cover,
+            artists: m.artists,
+            authors: m.authors,
+            description: m.description,
+            url: m.url,
+            tags: m.tags,
+            status: m.status as u8,
+            content_rating: m.content_rating as u8,
+            viewer: m.viewer as u8,
+            update_strategy: m.update_strategy as u8,
+            next_update_time: m.next_update_time,
+            chapters: m.chapters.map(|c| c.into_iter().map(Into::into).collect()),
+        }
+    }
+}
+impl From<AidokuManga> for Manga {
+    fn from(m: AidokuManga) -> Self {
+        Self {
+            source_key: m.source_key,
+            key: m.key,
+            title: m.title,
+            cover: m.cover,
+            artists: m.artists,
+            authors: m.authors,
+            description: m.description,
+            url: m.url,
+            tags: m.tags,
+            status: PublishingStatus::from_value(m.status),
+            content_rating: ContentRating::from_value(m.content_rating),
+            viewer: Viewer::from_value(m.viewer),
+            update_strategy: UpdateStrategy::from_value(m.update_strategy),
+            next_update_time: m.next_update_time,
+            chapters: m.chapters.map(|c| c.into_iter().map(Into::into).collect()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AidokuMangaPage {
+    pub entries: Vec<AidokuManga>,
+    pub has_next_page: bool,
+}
+impl From<MangaPageResult> for AidokuMangaPage {
+    fn from(r: MangaPageResult) -> Self {
+        Self {
+            entries: r.entries.into_iter().map(Into::into).collect(),
+            has_next_page: r.has_next_page,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AidokuChapter {
+    pub key: String,
+    pub title: Option<String>,
+    pub chapter_number: Option<f32>,
+    pub volume_number: Option<f32>,
+    pub date_uploaded: Option<i64>,
+    pub scanlators: Option<Vec<String>>,
+    pub url: Option<String>,
+    pub language: Option<String>,
+    pub thumbnail: Option<String>,
+    pub locked: bool,
+}
+impl From<Chapter> for AidokuChapter {
+    fn from(c: Chapter) -> Self {
+        Self {
+            key: c.key,
+            title: c.title,
+            chapter_number: c.chapter_number,
+            volume_number: c.volume_number,
+            date_uploaded: c.date_uploaded,
+            scanlators: c.scanlators,
+            url: c.url,
+            language: c.language,
+            thumbnail: c.thumbnail,
+            locked: c.locked,
+        }
+    }
+}
+impl From<AidokuChapter> for Chapter {
+    fn from(c: AidokuChapter) -> Self {
+        Self {
+            key: c.key,
+            title: c.title,
+            chapter_number: c.chapter_number,
+            volume_number: c.volume_number,
+            date_uploaded: c.date_uploaded,
+            scanlators: c.scanlators,
+            url: c.url,
+            language: c.language,
+            thumbnail: c.thumbnail,
+            locked: c.locked,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum AidokuPage {
+    Url {
+        url: String,
+        context: Vec<(String, String)>,
+    },
+    Text(String),
+    Image {
+        data: Option<Vec<u8>>,
+    },
+    ZipFile {
+        url: String,
+        file_path: String,
+    },
+}
+impl From<Page> for AidokuPage {
+    fn from(p: Page) -> Self {
+        match p.content {
+            PageContent::Url { url, context } => AidokuPage::Url {
+                url,
+                context: context.unwrap_or_default(),
+            },
+            PageContent::Text(t) => AidokuPage::Text(t),
+            PageContent::Image(data) => AidokuPage::Image { data },
+            PageContent::ZipFile { url, file_path } => AidokuPage::ZipFile { url, file_path },
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AidokuListing {
+    pub id: String,
+    pub name: String,
+    pub is_list: bool,
+}
+impl From<Listing> for AidokuListing {
+    fn from(l: Listing) -> Self {
+        Self {
+            id: l.id,
+            name: l.name,
+            is_list: matches!(l.kind, ListingKind::List),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum AidokuFilterValue {
+    Text {
+        id: String,
+        value: String,
+    },
+    Sort {
+        id: String,
+        index: i32,
+        ascending: bool,
+    },
+    Check {
+        id: String,
+        value: i64,
+    },
+    Select {
+        id: String,
+        value: String,
+    },
+    MultiSelect {
+        id: String,
+        included: Vec<String>,
+        excluded: Vec<String>,
+    },
+    Range {
+        id: String,
+        from: Option<f32>,
+        to: Option<f32>,
+    },
+}
+impl From<AidokuFilterValue> for FilterValue {
+    fn from(v: AidokuFilterValue) -> Self {
+        match v {
+            AidokuFilterValue::Text { id, value } => FilterValue::Text { id, value },
+            AidokuFilterValue::Sort {
+                id,
+                index,
+                ascending,
+            } => FilterValue::Sort(SortFilterValue {
+                id,
+                index,
+                ascending,
+            }),
+            AidokuFilterValue::Check { id, value } => FilterValue::Check { id, value },
+            AidokuFilterValue::Select { id, value } => FilterValue::Select { id, value },
+            AidokuFilterValue::MultiSelect {
+                id,
+                included,
+                excluded,
+            } => FilterValue::MultiSelect {
+                id,
+                included,
+                excluded,
+            },
+            AidokuFilterValue::Range { id, from, to } => FilterValue::Range { id, from, to },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AidokuFilter {
+    pub id: String,
+    pub title: Option<String>,
+    pub kind: String,
+    pub text: Option<String>,
+    pub options: Vec<String>,
+    pub ids: Option<Vec<String>>,
+    pub can_exclude: bool,
+    pub selected: Option<String>,
+    pub included: Option<Vec<String>>,
+    pub excluded: Option<Vec<String>>,
+    pub sort_index: Option<i32>,
+    pub sort_ascending: bool,
+    pub checked: Option<bool>,
+}
+impl From<Filter> for AidokuFilter {
+    fn from(f: Filter) -> Self {
+        let of = |kind: &str| Self {
+            id: f.id,
+            title: f.title,
+            kind: kind.to_string(),
+            ..Default::default()
+        };
+        match f.config {
+            FilterTypeConfig::Text => of("text"),
+            FilterTypeConfig::Sort {
+                options,
+                default_value,
+            } => Self {
+                options,
+                sort_index: default_value.as_ref().map(|d| d.index as i32),
+                sort_ascending: default_value.is_some_and(|d| d.ascending),
+                ..of("sort")
+            },
+            FilterTypeConfig::Check {
+                name,
+                can_exclude,
+                default_value,
+            } => Self {
+                text: name,
+                can_exclude,
+                checked: default_value,
+                ..of("check")
+            },
+            FilterTypeConfig::Select(cfg) => Self {
+                options: cfg.options,
+                ids: cfg.ids,
+                selected: cfg.default_value,
+                ..of("select")
+            },
+            FilterTypeConfig::MultiSelect(cfg) => Self {
+                options: cfg.options,
+                ids: cfg.ids,
+                can_exclude: cfg.can_exclude,
+                included: cfg.default_included,
+                excluded: cfg.default_excluded,
+                ..of("multi-select")
+            },
+            FilterTypeConfig::Note(text) => Self {
+                text: Some(text),
+                ..of("note")
+            },
+            FilterTypeConfig::Range => of("range"),
+        }
+    }
+}
+
+pub fn set_aidoku_default_setting(key: String, value_type: i32, value: String) {
+    crate::aidoku_wasm::host_defaults::set_setting_from_string(&key, value_type, &value);
+}
+

@@ -1,0 +1,344 @@
+import 'package:collection/collection.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:mangayomi/core/navigation/app_navigator.dart';
+import 'package:mangayomi/providers/sync_providers.dart';
+import 'package:mangayomi/services/sync_server.dart';
+import 'package:mangayomi/utils/error_toast.dart';
+import 'package:mangayomi/utils/log/logger.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:mangayomi/l10n/generated/app_localizations.dart';
+import 'package:mangayomi/models/manga.dart';
+import 'package:mangayomi/modules/more/data_and_storage/providers/backup_format.dart';
+import 'package:mangayomi/modules/more/data_and_storage/providers/backup_secrets.dart';
+import 'package:mangayomi/modules/more/widgets/dialog_actions.dart';
+import 'package:mangayomi/providers/l10n_providers.dart';
+import 'package:mangayomi/repositories/manga_repository.dart';
+import 'package:shiori/shiori.dart';
+
+import 'dart:async';
+
+Future<bool?> confirmSecrets(
+  BuildContext context,
+  TachiBkImportPreview preview,
+  BackupSecrets secrets,
+  BackupSecrets device,
+) async {
+  final l10n = context.l10n;
+  final differing = secrets.differingFrom(device, l10n);
+  final holds = _withContents(
+    l10n,
+    [l10n.backup_holds, ...secrets.describe(l10n)].join('\n'),
+    preview,
+  );
+  if (differing.isEmpty) {
+    final proceed = await showShioriConfirm(
+      context,
+      title: l10n.backup_keys_and_sign_ins,
+      message: holds,
+      confirmLabel: l10n.restore,
+    );
+    return proceed ? true : null;
+  }
+  return showDialog<bool>(
+    context: context,
+    builder: (dialogContext) => ShioriDialog(
+      title: l10n.backup_keys_and_sign_ins,
+      content: Text('$holds\n\n${l10n.backup_differs(differing.join(', '))}'),
+      actions: [
+        ShioriButton.quiet(
+          label: l10n.cancel,
+          onPressed: () => Navigator.pop(dialogContext),
+        ),
+        ShioriButton.secondary(
+          label: l10n.backup_use_file,
+          onPressed: () => Navigator.pop(dialogContext, true),
+        ),
+        ShioriButton(
+          label: l10n.backup_keep_device,
+          onPressed: () => Navigator.pop(dialogContext, false),
+        ),
+      ],
+    ),
+  );
+}
+
+String cameAlong(AppLocalizations l10n, BackupSecrets brought) {
+  final lines = brought.describe(l10n);
+  return lines.isEmpty
+      ? l10n.backup_nothing_came
+      : [l10n.backup_came_along, ...lines].join('\n');
+}
+
+Future<bool?> confirmKotatsuRestore(BuildContext context) {
+  final l10n = context.l10n;
+  return showShioriConfirm(
+    context,
+    title: l10n.restore_backup,
+    message: l10n.restore_kotatsu_warning,
+    confirmLabel: l10n.restore_backup,
+  );
+}
+
+Future<bool?> chooseImportMode(BuildContext context, {Set<ItemType>? kinds}) {
+  final l10n = context.l10n;
+  final options = [
+    ShioriChoice(
+      true,
+      l10n.import_mode_keep_existing,
+      subtitle: l10n.import_mode_keep_existing_subtitle,
+      icon: Symbols.merge_type_rounded,
+    ),
+    ShioriChoice(
+      false,
+      l10n.import_mode_replace,
+      subtitle: kinds == null
+          ? l10n.import_mode_replace_subtitle
+          : l10n.import_mode_replace_subtitle_kinds(kindsChoice(kinds)),
+      icon: Symbols.delete_sweep_rounded,
+    ),
+  ];
+  return showShioriChoice<bool>(
+    context,
+    title: l10n.restore_backup,
+    message: kinds == null
+        ? l10n.import_mode_message
+        : l10n.import_mode_message_kinds(kindsChoice(kinds)),
+    options: mangaRepository.countFavorites() == 0
+        ? options.reversed.toList()
+        : options,
+  );
+}
+
+String kindsChoice(Set<ItemType> kinds) =>
+    kinds.length == 1 ? kinds.single.name : 'other';
+
+Future<Map<String, bool>?> resolveCategoryConflicts(
+  BuildContext context,
+  List<String> conflicts,
+) async {
+  final l10n = context.l10n;
+  final kept = await showShioriMultiChoice<String>(
+    context,
+    title: l10n.category_conflict_title,
+    message: l10n.category_conflict_message,
+    selected: conflicts.toSet(),
+    confirmLabel: l10n.restore,
+    options: [for (final name in conflicts) ShioriChoice(name, name)],
+  );
+  if (kept == null) return null;
+  return {for (final name in conflicts) name: kept.contains(name)};
+}
+
+Future<Map<String, int>?> resolveSourceConflicts(
+  BuildContext context,
+  Map<String, ItemType> unmatched,
+) async {
+  final l10n = context.l10n;
+  const keep = -1;
+  final selections = <String, int>{
+    for (final name in unmatched.keys) name: keep,
+  };
+  return showShioriSheet<Map<String, int>>(
+    context,
+    title: l10n.source_conflict_title,
+    scrollable: false,
+    builder: (sheetContext) => StatefulBuilder(
+      builder: (sheetContext, setState) => Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: ShioriSpace.s16),
+            child: Text(
+              l10n.source_conflict_message,
+              style: sheetContext.shiori.caption,
+            ),
+          ),
+          Flexible(
+            child: ListView(
+              shrinkWrap: true,
+              padding: const EdgeInsets.only(top: ShioriSpace.s8),
+              children: [
+                for (final MapEntry(key: name, value: itemType)
+                    in unmatched.entries)
+                  ShioriValueRow<int>(
+                    title: name,
+                    value: selections[name]!,
+                    options: [
+                      ShioriChoice(keep, l10n.source_conflict_keep),
+                      for (final source in installedSourcesFor(itemType))
+                        ShioriChoice(
+                          source.id!,
+                          "${source.name} (${source.lang})",
+                        ),
+                    ],
+                    onChanged: (v) => setState(() => selections[name] = v),
+                  ),
+              ],
+            ),
+          ),
+          SafeArea(
+            top: false,
+            minimum: const EdgeInsets.all(ShioriSpace.s16),
+            child: ShioriButton(
+              label: l10n.restore,
+              expand: true,
+              onPressed: () => Navigator.pop(sheetContext, {
+                for (final e in selections.entries)
+                  if (e.value != keep) e.key: e.value,
+              }),
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
+Future<bool?> confirmImportSummary(
+  BuildContext context,
+  TachiBkImportPreview preview,
+) {
+  final l10n = context.l10n;
+  return showShioriConfirm(
+    context,
+    title: l10n.restore_backup,
+    message: _withContents(
+      l10n,
+      l10n.import_summary_message(
+        preview.newSeriesCount,
+        preview.updatedSeriesCount,
+        preview.newChapterCount,
+      ),
+      preview,
+    ),
+    confirmLabel: l10n.restore,
+  );
+}
+
+String _withContents(
+  AppLocalizations l10n,
+  String message,
+  TachiBkImportPreview preview,
+) {
+  final kinds = preview.titlesByType;
+  return [
+    message,
+    if (kinds.values.any((n) => n > 0))
+      l10n.restore_preview_kinds(
+        kinds[ItemType.manga] ?? 0,
+        kinds[ItemType.anime] ?? 0,
+        kinds[ItemType.novel] ?? 0,
+      ),
+    if (preview.localBooks > 0)
+      preview.missingLocalFolders.isEmpty
+          ? l10n.restore_preview_local_books(preview.localBooks)
+          : l10n.restore_preview_local_folders(
+              preview.localBooks,
+              preview.missingLocalFolders.join(', '),
+            ),
+  ].join('\n\n');
+}
+
+Future<bool?> confirmReplaceSummary(
+  BuildContext context,
+  TachiBkImportPreview preview, {
+  Set<ItemType>? kinds,
+}) async {
+  final current = {
+    for (final type in ItemType.values)
+      type: kinds == null
+          ? await mangaRepository.countFavoritesByItemType(type)
+          : kinds.contains(type)
+          ? (await mangaRepository.getFavoritesNonLocalArchiveByItemType(type))
+                .length
+          : 0,
+  };
+  if (!context.mounted) return null;
+  final l10n = context.l10n;
+  final currentCount = current.values.sum;
+  final backupCount = preview.newSeriesCount + preview.updatedSeriesCount;
+  return showShioriConfirm(
+    context,
+    title: kinds == null
+        ? l10n.replace_summary_title
+        : l10n.replace_summary_title_kinds(kindsChoice(kinds)),
+    message: _withContents(
+      l10n,
+      [
+        kinds == null
+            ? l10n.replace_summary_message(currentCount, backupCount)
+            : l10n.replace_summary_message_kinds(
+                kindsChoice(kinds),
+                currentCount,
+                backupCount,
+              ),
+        if (kinds == null && currentCount > 0)
+          l10n.replace_summary_current_kinds(
+            current[ItemType.manga]!,
+            current[ItemType.anime]!,
+            current[ItemType.novel]!,
+          ),
+      ].join('\n\n'),
+      preview,
+    ),
+    confirmLabel: l10n.replace_summary_confirm,
+    destructive: true,
+  );
+}
+
+/// No sync meanwhile, a rollback would lose what it wrote
+Future<bool> restoreWithCopy(
+  BuildContext context, {
+  required Future<String> Function() take,
+  required Future<void> Function(BuildContext context, String? copy) restore,
+}) async {
+  final page = pageOr(context);
+  final l10n = context.l10n;
+  final container = ProviderScope.containerOf(context, listen: false);
+  final server = container.read(syncServerProvider(syncId: 1).notifier);
+  final guard = container.read(restoreSyncGuardProvider.notifier)..start();
+  VoidCallback? hideBusy;
+  try {
+    if (server.busy) {
+      final cancelled = Completer<void>();
+      hideBusy = showBusyDialog(
+        context,
+        l10n.waiting_for_sync,
+        onCancel: cancelled.complete,
+      );
+      await Future.any([server.settled(), cancelled.future]);
+      hideBusy();
+      if (cancelled.isCompleted) return false;
+    }
+    hideBusy = showBusyDialog(page(), l10n.restoring_backup);
+    String? copy;
+    try {
+      copy = await take();
+    } catch (e, s) {
+      recordError(
+        e,
+        stack: s,
+        source: 'safety_backup',
+        level: LogLevel.warning,
+      );
+      hideBusy();
+      final proceed = await showShioriConfirm(
+        page(),
+        title: l10n.restore_without_safety_copy_title,
+        message: l10n.restore_without_safety_copy_message(
+          errorToastMessage(e, maxLength: 120),
+        ),
+        confirmLabel: l10n.restore_without_safety_copy_confirm,
+        destructive: true,
+      );
+      if (!proceed) return false;
+      hideBusy = showBusyDialog(page(), l10n.restoring_backup);
+    }
+    await restore(page(), copy);
+    return true;
+  } finally {
+    hideBusy?.call();
+    guard.finish();
+  }
+}

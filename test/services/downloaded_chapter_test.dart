@@ -1,0 +1,466 @@
+// ignore_for_file: depend_on_referenced_packages
+import 'dart:io';
+
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:mangayomi/models/chapter.dart';
+import 'package:mangayomi/models/download.dart';
+import 'package:mangayomi/models/manga.dart';
+import 'package:mangayomi/models/settings.dart';
+import 'package:mangayomi/providers/storage_provider.dart';
+import 'package:mangayomi/repositories/db.dart';
+import 'package:mangayomi/services/downloaded_chapter.dart';
+import 'package:mangayomi/services/get_html_content.dart';
+import 'package:mangayomi/utils/extensions/chapter_extensions.dart';
+import 'package:path/path.dart' as p;
+
+import '../support/test_paths.dart';
+import '../support/titles.dart';
+import '../support/test_db.dart';
+
+void main() {
+  late Directory directory;
+
+  setUp(() => directory = useTestFolders());
+
+  void write(String name) =>
+      File(p.join(directory.path, name)).writeAsStringSync('');
+
+  group('findDownloadedChapterIn', () {
+    late Directory downloads;
+    late Directory earlier;
+
+    setUp(() {
+      downloads = Directory(p.join(directory.path, 'downloads', 'Manga'))
+        ..createSync(recursive: true);
+      earlier = Directory(p.join(directory.path, 'earlier', 'Manga'))
+        ..createSync(recursive: true);
+    });
+
+    Future<DownloadedChapter?> find({bool isComplete = true}) =>
+        findDownloadedChapterIn(
+          [downloads, earlier],
+          chapterName: 'Chapter 1',
+          chapterDirectoryName: 'Chapter 1',
+          isComplete: isComplete,
+        );
+
+    void writeArchive(Directory into) =>
+        File(p.join(into.path, 'Chapter 1.cbz')).writeAsStringSync('');
+
+    void writePages(Directory into, int count) {
+      final pages = Directory(p.join(into.path, 'Chapter 1'))..createSync();
+      for (var i = 1; i <= count; i++) {
+        File(p.join(pages.path, '${i.toString().padLeft(3, '0')}.jpg'))
+            .writeAsStringSync('');
+      }
+    }
+
+    test('is null when nothing was downloaded anywhere', () async {
+      expect(await find(), isNull);
+    });
+
+    test('finds an archive in the downloads directory', () async {
+      writeArchive(downloads);
+      expect((await find())?.archive?.path, startsWith(downloads.path));
+    });
+
+    test('falls back to an earlier folder', () async {
+      writeArchive(earlier);
+      expect((await find())?.archive?.path, startsWith(earlier.path));
+    });
+
+    test('prefers the downloads directory when both hold a copy', () async {
+      writeArchive(downloads);
+      writeArchive(earlier);
+      expect((await find())?.archive?.path, startsWith(downloads.path));
+    });
+
+    test('finds a page folder and counts it', () async {
+      writePages(downloads, 3);
+      final found = await find();
+      expect(found?.pagesDirectory?.path, startsWith(downloads.path));
+      expect(found?.pageCount, 3);
+    });
+
+    test('finds a page folder in an earlier folder too', () async {
+      writePages(earlier, 2);
+      expect((await find())?.pagesDirectory?.path, startsWith(earlier.path));
+    });
+
+    test('ignores a page folder while the download is still running', () async {
+      writePages(downloads, 3);
+      expect((await find(isComplete: false)), isNull);
+    });
+
+    test('still takes an archive while a download is running, since an archive '
+        'is only written once the download finished', () async {
+      writeArchive(downloads);
+      expect((await find(isComplete: false))?.archive, isNotNull);
+    });
+
+    test('prefers the archive over a page folder beside it', () async {
+      writeArchive(downloads);
+      writePages(downloads, 3);
+      expect((await find())?.archive, isNotNull);
+      expect((await find())?.pagesDirectory, isNull);
+    });
+  });
+
+  group('listDownloadedPageFiles', () {
+    Future<List<String>> names(Directory directory) async => [
+      for (final file in await listDownloadedPageFiles(directory))
+        p.basename(file.path),
+    ];
+
+    test('lists a complete chapter in reading order', () async {
+      for (final name in ['003.jpg', '001.jpg', '002.jpg']) {
+        write(name);
+      }
+      expect(await names(directory), ['001.jpg', '002.jpg', '003.jpg']);
+    });
+
+    test('keeps each page under the extension it was saved with', () async {
+      write('001.jpg');
+      write('002.webp');
+      write('003.avif');
+      expect(await names(directory), ['001.jpg', '002.webp', '003.avif']);
+    });
+
+    test(
+      'takes the first known extension when a page is there twice',
+      () async {
+        write('001.png');
+        write('001.jpg');
+        expect(await names(directory), ['001.jpg']);
+      },
+    );
+
+    test('is empty when a page is missing before a later one', () async {
+      write('001.jpg');
+      write('002.jpg');
+      write('004.jpg');
+      expect(await names(directory), isEmpty);
+    });
+
+    test('ignores a file named with a number too big to be a page', () async {
+      write('001.jpg');
+      write('99999999999999999999.jpg');
+      expect(await names(directory), ['001.jpg']);
+    });
+
+    test('is empty for a folder holding no first page', () async {
+      write('cover.jpg');
+      Directory(p.join(directory.path, '001.jpg.d')).createSync();
+      expect(await names(directory), isEmpty);
+    });
+
+    test('is empty for a folder that was never created', () async {
+      expect(
+        await listDownloadedPageFiles(
+          Directory(p.join(directory.path, 'missing')),
+        ),
+        isEmpty,
+      );
+    });
+  });
+
+  group('two chapters of one name', () {
+    late Chapter sub;
+    late Chapter dub;
+
+    setUp(() async {
+      await openTestDb();
+      final show = testManga(
+        id: 1,
+        name: 'Show',
+        source: 'test',
+        sourceId: 1,
+        link: '/show',
+        itemType: ItemType.anime,
+      );
+      Chapter episode(String scanlator) => Chapter(
+        mangaId: 1,
+        name: 'Episode 1',
+        url: '/1/$scanlator',
+        scanlator: scanlator,
+      )..manga.value = show;
+      sub = episode('Sub');
+      dub = episode('Dub');
+      await isar.writeTxn(() async {
+        await isar.mangas.put(show);
+        await isar.chapters.putAll([sub, dub]);
+        await sub.manga.save();
+        await dub.manga.save();
+        await isar.downloads.put(
+          Download(
+            id: sub.id,
+            succeeded: 1,
+            failed: 0,
+            total: 1,
+            isDownload: true,
+            isStartDownload: true,
+          ),
+        );
+      });
+      write('Episode 1.mp4');
+    });
+
+    Future<List<String>> entities(Chapter chapter) async => [
+      for (final e in await chapter.downloadedEntitiesIn(directory))
+        if (e.existsSync()) p.basename(e.path),
+    ];
+
+    Future<String> pagesFolder(Chapter chapter) async => p.basename(
+      (await StorageProvider().getMangaChapterDirectory(
+        chapter,
+        mangaMainDirectory: directory,
+      ))!.path,
+    );
+
+    test('the second takes its id and each keeps its own files', () async {
+      expect(downloadName(sub), 'Episode 1');
+      expect(await entities(dub), isEmpty);
+      expect(await pagesFolder(dub), 'Dub_Episode 1 [${dub.id}]');
+
+      expect(downloadNamedById(dub), isTrue);
+      await isar.writeTxn(
+        () => isar.downloads.put(
+          Download(
+            id: dub.id,
+            succeeded: 1,
+            failed: 0,
+            total: 1,
+            isDownload: true,
+            isStartDownload: true,
+          )..namedById = true,
+        ),
+      );
+      write('${downloadName(dub)}.mp4');
+
+      expect(downloadName(dub), 'Episode 1 [${dub.id}]');
+      expect(await entities(sub), ['Episode 1.mp4']);
+      expect(await entities(dub), ['Episode 1 [${dub.id}].mp4']);
+      expect(await pagesFolder(dub), 'Dub_Episode 1 [${dub.id}]');
+    });
+
+    test('another title of that name at the source takes its id too', () async {
+      final remake = testManga(
+        id: 2,
+        name: 'Show',
+        source: 'test',
+        sourceId: 1,
+        link: '/remake',
+        itemType: ItemType.anime,
+      );
+      final first = Chapter(id: 90, mangaId: 2, name: 'Episode 1', url: '/2/1')
+        ..manga.value = remake;
+      isar.writeTxnSync(() {
+        isar.mangas.putSync(remake);
+        isar.chapters.putSync(first);
+      });
+      expect(downloadName(first), 'Episode 1 [90]');
+      expect(await entities(first), isEmpty);
+    });
+
+    test('cancelling the second before it starts deletes nothing', () async {
+      await isar.writeTxn(
+        () => isar.downloads.put(
+          Download(
+            id: dub.id,
+            succeeded: 0,
+            failed: 0,
+            total: 100,
+            isDownload: false,
+            isStartDownload: true,
+          ),
+        ),
+      );
+      expect(await dub.downloadedFilesOnDisk(), isEmpty);
+      expect(await entities(dub), isEmpty);
+      expect(await entities(sub), ['Episode 1.mp4']);
+    });
+  });
+
+  test(
+    'a download is deleted where downloads go, not in a local folder',
+    () async {
+      await openTestDb();
+      final own = p.join(directory.path, 'books');
+      final chapter = Chapter(id: 1, mangaId: 1, name: 'Chapter 1')
+        ..manga.value = testManga(
+          id: 1,
+          name: 'Work',
+          source: 'test',
+          sourceId: 1,
+          link: '/work',
+        );
+      final record = Download(
+        id: 1,
+        succeeded: 100,
+        failed: 0,
+        total: 100,
+        isDownload: true,
+        isStartDownload: true,
+      );
+      await isar.writeTxn(() async {
+        await isar.settings.put(
+          Settings()..namedLocalFolders = [LocalFolder.fromPath(path: own)],
+        );
+        await isar.mangas.put(chapter.manga.value!);
+        await isar.chapters.put(chapter);
+        await chapter.manga.save();
+        await isar.downloads.put(record);
+      });
+      final downloaded = File(
+        p.join(
+          (await StorageProvider().getMangaMainDirectory(chapter))!.path,
+          'Chapter 1.cbz',
+        ),
+      )..createSync(recursive: true);
+      final copy = File(p.join(own, 'Work', 'Chapter 1.cbz'))
+        ..createSync(recursive: true);
+
+      await chapter.forgetLostDownload();
+      expect(isar.downloads.getSync(1), isNotNull);
+      expect(await chapter.hasDownloadedFiles(), isTrue);
+      await chapter.deleteDownloadedEntities(
+        await chapter.downloadedFilesOnDisk(),
+      );
+      expect(downloaded.existsSync(), isFalse);
+      expect(copy.existsSync(), isTrue);
+
+      await chapter.forgetLostDownload();
+      expect(isar.downloads.getSync(1), isNull);
+    },
+  );
+
+  test('earlier download folders are read and deleted from', () {
+    expect(earlierLocationsAfterMove(['/a'], from: '', to: '/b'), ['/a', '']);
+    expect(earlierLocationsAfterMove(['/a', ''], from: '/b', to: ''), [
+      '/a',
+      '/b',
+    ]);
+    expect(earlierLocationsAfterMove(['/a'], from: '/a', to: '/a'), isEmpty);
+  });
+
+  test('downloads in an earlier folder are found and deleted, '
+      'a local folder never looked through', () async {
+    await openTestDb();
+    final books = p.join(directory.path, 'books');
+    final chosen = Directory(p.join(directory.path, 'chosen'))..createSync();
+    final old = Directory(p.join(directory.path, 'old'))..createSync();
+    final settings = Settings()
+      ..namedLocalFolders = [LocalFolder.fromPath(path: books)]
+      ..downloadLocation = chosen.path
+      ..earlierDownloadLocations = [
+        '',
+        old.path,
+        p.join(directory.path, 'gone'),
+      ];
+    final chapter = Chapter(id: 1, mangaId: 1, name: 'Chapter 1')
+      ..manga.value = (Manga(
+        source: 'test',
+        author: '',
+        artist: '',
+        genre: const [],
+        imageUrl: '',
+        lang: 'en',
+        link: '/work',
+        name: 'Work',
+        status: Status.ongoing,
+        description: '',
+        sourceId: 1,
+      )..id = 1);
+    await isar.writeTxn(() async {
+      await isar.settings.put(settings);
+      await isar.mangas.put(chapter.manga.value!);
+      await isar.chapters.put(chapter);
+      await chapter.manga.save();
+      await isar.downloads.put(
+        Download(
+          id: 1,
+          succeeded: 100,
+          failed: 0,
+          total: 100,
+          isDownload: true,
+          isStartDownload: true,
+        ),
+      );
+    });
+    final storage = StorageProvider();
+    Future<File> archiveIn(Settings where) async => File(
+      p.join(
+        (await storage.getMangaMainDirectory(chapter, settings: where))!.path,
+        'Chapter 1.cbz',
+      ),
+    )..createSync(recursive: true);
+    final inDefault = await archiveIn(Settings());
+    final inOld = await archiveIn(Settings(downloadLocation: old.path));
+    final inLocal = File(p.join(books, 'Work', 'Chapter 1.cbz'))
+      ..createSync(recursive: true);
+
+    final found = await downloadDirectories(chapter);
+    final listed = found.map((d) => d.path).toList();
+    expect(listed.take(3), [
+      (await storage.getMangaMainDirectory(chapter))!.path,
+      p.dirname(inDefault.path),
+      p.dirname(inOld.path),
+    ]);
+    expect(listed, isNot(contains(p.join(books, 'Work'))));
+    expect(listed.where((f) => f.contains('gone')), isEmpty);
+    expect(await chapter.hasDownloadedFiles(), isTrue);
+
+    final novel = Chapter(id: 2, mangaId: 2, name: 'Chapter 1')
+      ..manga.value = (Manga(
+        source: 'test',
+        author: '',
+        artist: '',
+        genre: const [],
+        imageUrl: '',
+        lang: 'en',
+        link: '/novel',
+        name: 'Novel',
+        status: Status.ongoing,
+        description: '',
+        sourceId: 1,
+        itemType: ItemType.novel,
+      )..id = 2);
+    final text = await storage.getMangaChapterDirectory(
+      novel,
+      mangaMainDirectory: await storage.getMangaMainDirectory(
+        novel,
+        settings: Settings(downloadLocation: old.path),
+      ),
+    );
+    File(p.join(text!.path, 'Chapter 1.html'))
+      ..createSync(recursive: true)
+      ..writeAsStringSync(
+        '<p>Once upon a time</p><img src="image_1.png">'
+        '<img src="file:///etc/other.png">',
+      );
+    final container = ProviderContainer(retry: (_, _) => null);
+    addTearDown(container.dispose);
+    final (html, _) = await container.read(
+      getHtmlContentProvider(chapter: novel).future,
+    );
+    expect(html, contains('Once upon a time'));
+    final kept = File(p.join(text.path, 'image_1.png')).absolute.uri;
+    expect(html, contains('src="$kept"'));
+    expect(html, isNot(contains('other.png')));
+
+    await chapter.deleteDownloadedEntities(
+      await chapter.downloadedFilesOnDisk(),
+    );
+    expect(inDefault.existsSync(), isFalse);
+    expect(inOld.existsSync(), isFalse);
+    expect(inLocal.existsSync(), isTrue);
+  });
+
+  test('a title named with dots alone keeps a folder of its own', () {
+    for (final name in ['.', '..', ' . ']) {
+      expect(titleFolderName(testManga(id: 4, name: name)), 'title_4');
+    }
+    expect(titleFolderName(testManga(id: 4, name: '..hack')), '..hack');
+  });
+}

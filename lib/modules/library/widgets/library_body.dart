@@ -1,0 +1,442 @@
+import 'package:mangayomi/modules/browse/sourceless/missing_sources.dart';
+import 'package:mangayomi/modules/library/providers/library_pages.dart';
+import 'package:mangayomi/modules/library/providers/library_settings_provider.dart';
+import 'package:mangayomi/modules/library/widgets/active_filter_chips.dart';
+import 'package:mangayomi/modules/library/widgets/category_sheet.dart';
+import 'package:mangayomi/modules/widgets/bottom_select_bar.dart';
+import 'package:mangayomi/repositories/settings_repository.dart';
+import 'package:mangayomi/utils/item_type_localization.dart';
+
+import 'dart:async';
+
+import 'package:material_ui/material_ui.dart';
+import 'package:mangayomi/modules/app_links/open_files.dart';
+import 'package:mangayomi/providers/browse_state_provider.dart';
+import 'package:mangayomi/providers/installed_sources_provider.dart';
+import 'package:mangayomi/modules/settings/browse/add_repository_dialog.dart';
+import 'package:mangayomi/modules/browse/providers/browse_initial_tab_provider.dart';
+import 'package:mangayomi/modules/browse/browse_screen.dart';
+import 'package:go_router/go_router.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:mangayomi/models/manga.dart';
+import 'package:mangayomi/models/settings.dart';
+import 'package:mangayomi/modules/library/providers/isar_providers.dart';
+import 'package:mangayomi/modules/library/providers/library_source_badge_provider.dart';
+import 'package:mangayomi/modules/library/providers/library_state_provider.dart';
+import 'package:mangayomi/modules/library/widgets/library_gridview_widget.dart';
+import 'package:mangayomi/modules/library/widgets/library_listview_widget.dart';
+import 'package:mangayomi/modules/title/providers/state_providers.dart';
+import 'package:mangayomi/modules/widgets/error_state.dart';
+import 'package:mangayomi/modules/library/widgets/library_update_runner.dart';
+import 'package:mangayomi/providers/l10n_providers.dart';
+import 'package:mangayomi/utils/platform_utils.dart';
+import 'package:shiori/shiori.dart';
+import 'package:mangayomi/modules/library/utils/rescan_local_library.dart';
+import 'package:mangayomi/providers/downloaded_only_state_provider.dart';
+import 'package:mangayomi/modules/widgets/cover_grid_skeleton.dart';
+import 'package:mangayomi/modules/widgets/entry_badge_chip.dart';
+import 'package:mangayomi/modules/more/data_and_storage/widgets/unified_restore.dart';
+import 'package:mangayomi/services/local_books/local_titles.dart';
+
+class LibraryBody extends ConsumerWidget {
+  const LibraryBody({super.key, required this.page, required this.searchOpen});
+
+  final LibraryPage page;
+
+  final bool searchOpen;
+
+  Widget _list(BuildContext context, Widget header, List<Widget> slivers) =>
+      ColoredBox(
+        color: context.shiori.color.ink0,
+        child: CustomScrollView(
+          key: PageStorageKey(page),
+          primary: true,
+          physics: const AlwaysScrollableScrollPhysics(),
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+          slivers: [
+            SliverToBoxAdapter(child: header),
+            ...slivers,
+          ],
+        ),
+      );
+
+  Widget _header(WidgetRef ref) {
+    final kind = page.kind;
+    return OffWhileSelecting(
+      selecting: ref.watch(isLongPressedStateProvider),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (isTv && !searchOpen) const MissingSourcesLine(),
+          ActiveFilterChips(kinds: [kind]),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final l10n = l10nLocalizations(context)!;
+    final itemType = page.kind;
+    final displayType = ref.watch(
+      libraryDisplayTypeStateProvider(itemType: itemType),
+    );
+    final header = _header(ref);
+
+    return ref
+        .watch(libraryPageProvider(page))
+        .when(
+          data: (entries) {
+            final data =
+                ref.watch(libraryTitlesProvider(page)).value ?? entries;
+
+            Widget refreshable(Widget child) => RefreshIndicator(
+              onRefresh: () async {
+                await rescanLocalLibrary(ref);
+                if (!context.mounted) return;
+                unawaited(
+                  updateLibrary(
+                    context: context,
+                    mangaList: data,
+                    kinds: {itemType},
+                    doing: updatingTab(l10n, ref, page),
+                    wholeLibrary: page.tab == LibraryTab.all,
+                  ),
+                );
+              },
+              child: child,
+            );
+
+            if (entries.isEmpty) {
+              final narrowed = data.isNotEmpty;
+              final filtered = narrowed && libraryIsFiltered(ref, itemType);
+              final downloadedOnly =
+                  narrowed && ref.watch(downloadedOnlyStateProvider);
+              final library = ref
+                  .watch(
+                    getAllMangaStreamProvider(
+                      categoryId: null,
+                      itemType: itemType,
+                    ),
+                  )
+                  .value;
+              final emptyCategory =
+                  !narrowed &&
+                  page.tab is int &&
+                  (library?.isNotEmpty ?? false);
+              final noSource =
+                  !narrowed &&
+                  !emptyCategory &&
+                  ref
+                          .watch(installedSourcesProvider)
+                          .value
+                          ?.any(
+                            (s) => s.itemType == itemType && !isLocalSource(s),
+                          ) ==
+                      false;
+              return refreshable(
+                _list(context, header, [
+                  SliverFillRemaining(
+                    hasScrollBody: false,
+                    child: Padding(
+                      padding: pageBottomInsets(context),
+                      child: emptyCategory
+                          ? ShioriEmptyState(
+                              mood: ShioriMood.smiling,
+                              title: l10n.empty_category,
+                              actionLabel: l10n.add_titles,
+                              onAction: () => addTitlesToCategory(
+                                context,
+                                ref,
+                                itemType,
+                                page.tab as int,
+                              ),
+                            )
+                          : noSource &&
+                                ref
+                                    .watch(
+                                      extensionsRepoStateProvider(itemType),
+                                    )
+                                    .isEmpty
+                          ? ShioriEmptyState(
+                              mood: ShioriMood.smiling,
+                              title: l10n.empty_library,
+                              message: l10n.onboarding_body,
+                              actionLabel: l10n.add_repository,
+                              onAction: () => showAddRepoDialog(context),
+                              secondaryLabel: l10n.onboarding_open_files,
+                              onSecondary: () => pickAndOpenFiles(context, ref),
+                              thirdLabel: l10n.restore_backup,
+                              onThird: () => performRestore(context, ref),
+                            )
+                          : ShioriEmptyState(
+                              mood: narrowed
+                                  ? ShioriMood.searching
+                                  : ShioriMood.smiling,
+                              title: narrowed
+                                  ? l10n.no_result
+                                  : l10n.empty_library,
+                              message: narrowed
+                                  ? null
+                                  : l10n.empty_library_hint,
+                              secondaryLabel: narrowed
+                                  ? null
+                                  : l10n.restore_backup,
+                              onSecondary: narrowed
+                                  ? null
+                                  : () => performRestore(context, ref),
+                              actionLabel: filtered
+                                  ? l10n.reset_filters
+                                  : downloadedOnly
+                                  ? l10n.turn_off_downloaded_only
+                                  : narrowed
+                                  ? null
+                                  : l10n.browse,
+                              onAction: filtered
+                                  ? () => resetLibraryFilters(ref, itemType)
+                                  : downloadedOnly
+                                  ? () => ref
+                                        .read(
+                                          downloadedOnlyStateProvider.notifier,
+                                        )
+                                        .setDownloadedOnly(false)
+                                  : narrowed
+                                  ? null
+                                  : () {
+                                      ref
+                                          .read(
+                                            browseInitialTabProvider.notifier,
+                                          )
+                                          .request(
+                                            BrowseTab(
+                                              itemType,
+                                              noSource
+                                                  ? BrowseTabKind.extensions
+                                                  : BrowseTabKind.sources,
+                                            ),
+                                          );
+                                      context.go('/browse');
+                                    },
+                            ),
+                    ),
+                  ),
+                ]),
+              );
+            }
+
+            return refreshable(
+              _list(context, header, [
+                LibraryTitlesSliver(itemType: itemType, entries: entries),
+                SliverPadding(padding: pageBottomInsets(context)),
+              ]),
+            );
+          },
+          error: (error, _) => ErrorState(
+            detail: error,
+            onRetry: () => ref.invalidate(
+              getAllMangaStreamProvider(categoryId: null, itemType: itemType),
+            ),
+          ),
+          loading: () => TitlesSkeleton(
+            display: displayType,
+            gridSize: ref.watch(
+              libraryGridSizeStateProvider(itemType: itemType),
+            ),
+          ),
+        );
+  }
+}
+
+class LibraryTitlesSliver extends ConsumerWidget {
+  const LibraryTitlesSliver({
+    super.key,
+    required this.itemType,
+    required this.entries,
+  });
+
+  final ItemType itemType;
+  final List<Manga> entries;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final settings =
+        ref.watch(librarySettingsProvider) ?? settingsRepository.current;
+    bool on(LibrarySwitch which) =>
+        ref.watch(librarySwitchStateProvider(itemType: itemType, which: which));
+    final displayType = ref.watch(
+      libraryDisplayTypeStateProvider(itemType: itemType),
+    );
+    final continueReaderBtn = on(LibrarySwitch.continueButton);
+    final downloadedChapter = on(LibrarySwitch.downloadedBadge);
+    final language = on(LibrarySwitch.languageBadge);
+    final localSource = on(LibrarySwitch.ownFilesBadge);
+    final mangaIdsList = ref.watch(mangasListStateProvider);
+    final sourceBadge = ref.watch(librarySourceBadgeProvider);
+    return displayType == DisplayType.list
+        ? LibraryListViewWidget(
+            entriesManga: entries,
+            continueReaderBtn: continueReaderBtn,
+            downloadedChapter: downloadedChapter,
+            language: language,
+            mangaIdsList: mangaIdsList,
+            localSource: localSource,
+            settings: settings,
+          )
+        : LibraryGridViewWidget(
+            entriesManga: entries,
+            isCoverOnlyGrid: !(displayType == DisplayType.compactGrid),
+            isComfortableGrid: displayType == DisplayType.comfortableGrid,
+            continueReaderBtn: continueReaderBtn,
+            downloadedChapter: downloadedChapter,
+            language: language,
+            sourceBadge: sourceBadge,
+            mangaIdsList: mangaIdsList,
+            localSource: localSource,
+            itemType: itemType,
+            settings: settings,
+          );
+  }
+}
+
+class LibrarySearchResults extends ConsumerWidget {
+  const LibrarySearchResults({
+    super.key,
+    required this.pages,
+    required this.selecting,
+    required this.onIgnoreFilters,
+  });
+
+  final List<LibraryPage> pages;
+
+  final ItemType? selecting;
+
+  final ValueChanged<bool> onIgnoreFilters;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final l10n = context.l10n;
+    final results = [
+      for (final page in pages)
+        (page: page, titles: ref.watch(libraryPageProvider(page))),
+    ];
+    final found = [
+      for (final (:page, :titles) in results)
+        if (titles.value case final entries? when entries.isNotEmpty)
+          (page: page, entries: entries),
+    ];
+    final failed = results.where((r) => r.titles.hasError).firstOrNull;
+    if (failed != null) {
+      return ErrorState(
+        detail: failed.titles.error,
+        onRetry: () => ref.invalidate(
+          getAllMangaStreamProvider(
+            categoryId: null,
+            itemType: failed.page.kind,
+          ),
+        ),
+      );
+    }
+    final loading = results.any(
+      (r) => r.titles.isLoading && !r.titles.hasValue,
+    );
+    final dim = ref.watch(isLongPressedStateProvider);
+    final filtering = [
+      for (final page in pages)
+        !ref.watch(libraryUnfilteredProvider(itemType: page.kind)),
+    ].contains(true);
+    Widget off(ItemType kind, Widget sliver) => SliverIgnorePointer(
+      ignoring: dim && kind != selecting,
+      sliver: SliverOpacity(
+        opacity: dim && kind != selecting ? Alphas.disabled : 1,
+        sliver: sliver,
+      ),
+    );
+    return RefreshIndicator(
+      onRefresh: () async {
+        await rescanLocalLibrary(ref);
+        if (!context.mounted || found.isEmpty) return;
+        unawaited(
+          updateLibrary(
+            context: context,
+            mangaList: [for (final kind in found) ...kind.entries],
+            kinds: {for (final kind in found) kind.page.kind},
+          ),
+        );
+      },
+      child: ColoredBox(
+        color: context.shiori.color.ink0,
+        child: CustomScrollView(
+          primary: true,
+          physics: const AlwaysScrollableScrollPhysics(),
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+          slivers: [
+            if (filtering)
+              SliverToBoxAdapter(
+                child: ActiveFilterChips(
+                  first: FilterChip(
+                    label: Text(l10n.ignore_filters),
+                    selected: pages.first.ignoreFilters,
+                    onSelected: onIgnoreFilters,
+                  ),
+                  named: pages.length > 1,
+                  kinds: [
+                    for (final page in pages)
+                      if (!page.ignoreFilters) page.kind,
+                  ],
+                ),
+              ),
+            for (final (:page, :entries) in found) ...[
+              SliverToBoxAdapter(
+                child: ShioriSectionHeader(
+                  overline: true,
+                  title: '${page.kind.localized(l10n)} · ${entries.length}',
+                ),
+              ),
+              off(
+                page.kind,
+                LibraryTitlesSliver(itemType: page.kind, entries: entries),
+              ),
+            ],
+            if (found.isEmpty && !loading)
+              SliverFillRemaining(
+                hasScrollBody: false,
+                child: Padding(
+                  padding: pageBottomInsets(context),
+                  child: ShioriEmptyState(
+                    mood: ShioriMood.searching,
+                    title: l10n.no_titles_match,
+                    actionLabel: l10n.creator_search_all,
+                    onAction: () => context.push(
+                      '/globalSearch',
+                      extra: (pages.first.query, pages.first.kind),
+                    ),
+                  ),
+                ),
+              ),
+            SliverPadding(padding: pageBottomInsets(context)),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class CategoryBadge extends ConsumerWidget {
+  const CategoryBadge({super.key, required this.kind, required this.tab});
+
+  final ItemType kind;
+  final Object tab;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final page = (kind: kind, tab: tab, query: '', ignoreFilters: false);
+    final count = ref.watch(
+      libraryPageProvider(page).select((titles) => titles.value?.length),
+    );
+    if (count == null) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsetsDirectional.only(start: ShioriSpace.s4),
+      child: EntryBadgeChip(label: '$count'),
+    );
+  }
+}

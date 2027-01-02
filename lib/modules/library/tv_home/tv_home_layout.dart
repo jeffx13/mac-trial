@@ -1,0 +1,43 @@
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:mangayomi/models/manga.dart';
+import 'package:mangayomi/modules/library/providers/library_state_provider.dart';
+
+const double _defaultCardWidth = 150;
+
+double tvCardWidth(BuildContext context, int gridSize) {
+  final size = MediaQuery.sizeOf(context);
+  final raw = gridSize <= 0
+      ? _defaultCardWidth
+      : (size.width - 44) / gridSize - 8;
+  final cap = ((size.height * 0.5) / 1.66).clamp(120.0, 400.0);
+  return raw.clamp(90.0, cap);
+}
+
+double tvRowHeight(BuildContext context, int gridSize) =>
+    tvCardWidth(context, gridSize) * 1.66;
+
+int tvGridSize(WidgetRef ref) =>
+    ref.watch(libraryGridSizeStateProvider(itemType: ItemType.anime)) ?? 0;
+
+SliverGridDelegate tvGridDelegate(int gridSize) => gridSize <= 0
+    ? const SliverGridDelegateWithMaxCrossAxisExtent(
+        maxCrossAxisExtent: _defaultCardWidth + 10,
+        childAspectRatio: 0.60,
+        mainAxisSpacing: 6,
+        crossAxisSpacing: 6,
+      )
+    : SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: gridSize,
+        childAspectRatio: 0.60,
+        mainAxisSpacing: 6,
+        crossAxisSpacing: 6,
+      );
+
+bool isTvSelectKey(LogicalKeyboardKey k) =>
+    k == LogicalKeyboardKey.select ||
+    k == LogicalKeyboardKey.enter ||
+    k == LogicalKeyboardKey.numpadEnter ||
+    k == LogicalKeyboardKey.gameButtonA ||
+    k == LogicalKeyboardKey.space;

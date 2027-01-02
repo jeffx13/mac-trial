@@ -1,0 +1,51 @@
+name: Sync server
+
+# Tries the sync server's tests on Linux for dev/app/try_build.py, in its
+# repository for trials.
+on: push
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dart-lang/setup-dart@v1.7.2
+        with:
+          sdk: stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+      - name: Test
+        working-directory: server
+        run: |
+          mkdir ../out
+          dart pub get
+          dart run tool/package.dart
+          code=0
+          one() {
+            dart test > "../out/$1.txt" 2>&1 || code=$?
+            echo "$1 $(tail -n 1 "../out/$1.txt")" >> ../out/report.txt
+          }
+          for i in $(seq 1 25); do one "plain-$i"; done
+          for i in 1 2 3 4 5 6; do yes > /dev/null & done
+          for i in $(seq 1 25); do one "loaded-$i"; done
+          kill $(jobs -p) || true
+          cat ../out/report.txt
+          grep -h HUNG ../out/*.txt || true
+          exit $code
+      - if: always()
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: server-${{ matrix.os }}
+          path: out

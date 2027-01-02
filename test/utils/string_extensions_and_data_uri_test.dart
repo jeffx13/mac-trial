@@ -1,0 +1,92 @@
+import 'dart:convert';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:mangayomi/services/http/custom_extended_image_provider.dart';
+import 'package:mangayomi/utils/extensions/string_extensions.dart';
+
+void main() {
+  group('replaceForbiddenCharacters', () {
+    test('cuts a long name at a character boundary within the byte cap', () {
+      final name = '漫' * 200;
+      final cut = name.replaceForbiddenCharacters('_');
+      expect(cut.length * 3, lessThanOrEqualTo(maxFileNameStemBytes));
+      expect(cut.length, maxFileNameStemBytes ~/ 3);
+      expect('a:b'.replaceForbiddenCharacters('_'), 'a_b');
+    });
+  });
+
+  group('StringExtensions.getUrlWithoutDomain', () {
+    test('extracts path and query from normal HTTP URL', () {
+      expect(
+        'https://example.com/manga/chapter-1?page=2#top'.getUrlWithoutDomain,
+        '/manga/chapter-1?page=2#top',
+      );
+    });
+
+    test('extracts path from relative URL', () {
+      expect('/chapter-1'.getUrlWithoutDomain, '/chapter-1');
+    });
+
+    test('does not throw on invalid URI / JSON string payload', () {
+      const jsonPayload =
+          '{"showId":"srGrP23qJnjsHrRYD","translationType":["sub"],"episodeString":"20"}';
+      expect(jsonPayload.getUrlWithoutDomain, jsonPayload);
+    });
+
+    test('does not throw on invalid characters or schemes', () {
+      const invalid = ':::not-a-valid-uri:::';
+      expect(invalid.getUrlWithoutDomain, invalid);
+    });
+  });
+
+  test(
+    "a title's link opens at its source's site, however either is written",
+    () {
+      for (final link in [
+        '/a/1?b=2',
+        'a/1?b=2',
+        'https://old.example/a/1?b=2',
+      ]) {
+        for (final site in ['https://new.example', 'https://new.example/']) {
+          expect(link.atSite(site), 'https://new.example/a/1?b=2');
+        }
+      }
+    },
+  );
+
+  group('CustomExtendedNetworkImageProvider.tryDecodeDataUri', () {
+    test('decodes valid base64 gif data URI', () {
+      const uri =
+          'data:image/gif;base64,R0lGODdhAQABAPAAAMPDwwAAACwAAAAAAQABAAACAkQBADs=';
+      final bytes = CustomExtendedNetworkImageProvider.tryDecodeDataUri(uri);
+      expect(bytes, isNotNull);
+      expect(bytes!.isNotEmpty, isTrue);
+      expect(utf8.decode(bytes.sublist(0, 3)), 'GIF');
+    });
+
+    test('decodes plain text data URI', () {
+      const uri = 'data:text/plain;charset=utf-8,Hello%20World';
+      final bytes = CustomExtendedNetworkImageProvider.tryDecodeDataUri(uri);
+      expect(bytes, isNotNull);
+      expect(utf8.decode(bytes!), 'Hello World');
+    });
+
+    test('returns null for non-data URIs', () {
+      expect(
+        CustomExtendedNetworkImageProvider.tryDecodeDataUri(
+          'https://example.com/image.png',
+        ),
+        isNull,
+      );
+    });
+
+    test('returns null for malformed data URI', () {
+      expect(
+        CustomExtendedNetworkImageProvider.tryDecodeDataUri(
+          'data:invalid-format',
+        ),
+        isNull,
+      );
+    });
+  });
+}

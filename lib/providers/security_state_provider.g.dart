@@ -1,0 +1,359 @@
+// GENERATED CODE - DO NOT MODIFY BY HAND
+
+part of 'security_state_provider.dart';
+
+// **************************************************************************
+// RiverpodGenerator
+// **************************************************************************
+
+// GENERATED CODE - DO NOT MODIFY BY HAND
+// ignore_for_file: type=lint, type=warning
+
+@ProviderFor(AppLockEnabledState)
+final appLockEnabledStateProvider = AppLockEnabledStateProvider._();
+
+final class AppLockEnabledStateProvider
+    extends $NotifierProvider<AppLockEnabledState, bool> {
+  AppLockEnabledStateProvider._()
+    : super(
+        from: null,
+        argument: null,
+        retry: null,
+        name: r'appLockEnabledStateProvider',
+        isAutoDispose: true,
+        dependencies: null,
+        $allTransitiveDependencies: null,
+      );
+
+  @override
+  String debugGetCreateSourceHash() => _$appLockEnabledStateHash();
+
+  @$internal
+  @override
+  AppLockEnabledState create() => AppLockEnabledState();
+
+  /// {@macro riverpod.override_with_value}
+  Override overrideWithValue(bool value) {
+    return $ProviderOverride(
+      origin: this,
+      providerOverride: $SyncValueProvider<bool>(value),
+    );
+  }
+}
+
+String _$appLockEnabledStateHash() =>
+    r'5cadfcd5b756e8beedda973f6805850997ef61e4';
+
+abstract class _$AppLockEnabledState extends $Notifier<bool> {
+  bool build();
+  @$mustCallSuper
+  @override
+  WhenComplete runBuild() {
+    final ref = this.ref as $Ref<bool, bool>;
+    final element =
+        ref.element
+            as $ClassProviderElement<
+              AnyNotifier<bool, bool>,
+              bool,
+              Object?,
+              Object?
+            >;
+    return element.handleCreate(ref, build);
+  }
+}
+
+/// keepAlive, or turning the lock on rebuilds it as locked
+
+@ProviderFor(AppUnlockedState)
+final appUnlockedStateProvider = AppUnlockedStateProvider._();
+
+/// keepAlive, or turning the lock on rebuilds it as locked
+final class AppUnlockedStateProvider
+    extends $NotifierProvider<AppUnlockedState, bool> {
+  /// keepAlive, or turning the lock on rebuilds it as locked
+  AppUnlockedStateProvider._()
+    : super(
+        from: null,
+        argument: null,
+        retry: null,
+        name: r'appUnlockedStateProvider',
+        isAutoDispose: false,
+        dependencies: null,
+        $allTransitiveDependencies: null,
+      );
+
+  @override
+  String debugGetCreateSourceHash() => _$appUnlockedStateHash();
+
+  @$internal
+  @override
+  AppUnlockedState create() => AppUnlockedState();
+
+  /// {@macro riverpod.override_with_value}
+  Override overrideWithValue(bool value) {
+    return $ProviderOverride(
+      origin: this,
+      providerOverride: $SyncValueProvider<bool>(value),
+    );
+  }
+}
+
+String _$appUnlockedStateHash() => r'a603f5644ca223570b76886fd0c15341aebfcbdf';
+
+/// keepAlive, or turning the lock on rebuilds it as locked
+
+abstract class _$AppUnlockedState extends $Notifier<bool> {
+  bool build();
+  @$mustCallSuper
+  @override
+  WhenComplete runBuild() {
+    final ref = this.ref as $Ref<bool, bool>;
+    final element =
+        ref.element
+            as $ClassProviderElement<
+              AnyNotifier<bool, bool>,
+              bool,
+              Object?,
+              Object?
+            >;
+    return element.handleCreate(ref, build);
+  }
+}
+
+@ProviderFor(appLocked)
+final appLockedProvider = AppLockedProvider._();
+
+final class AppLockedProvider extends $FunctionalProvider<bool, bool, bool>
+    with $Provider<bool> {
+  AppLockedProvider._()
+    : super(
+        from: null,
+        argument: null,
+        retry: null,
+        name: r'appLockedProvider',
+        isAutoDispose: true,
+        dependencies: null,
+        $allTransitiveDependencies: null,
+      );
+
+  @override
+  String debugGetCreateSourceHash() => _$appLockedHash();
+
+  @$internal
+  @override
+  $ProviderElement<bool> $createElement($ProviderPointer pointer) =>
+      $ProviderElement(pointer);
+
+  @override
+  bool create(Ref ref) {
+    return appLocked(ref);
+  }
+
+  /// {@macro riverpod.override_with_value}
+  Override overrideWithValue(bool value) {
+    return $ProviderOverride(
+      origin: this,
+      providerOverride: $SyncValueProvider<bool>(value),
+    );
+  }
+}
+
+String _$appLockedHash() => r'1b4584af8a387218ef03e1509606a1505c6ba0a1';
+
+@ProviderFor(AppLockDelayState)
+final appLockDelayStateProvider = AppLockDelayStateProvider._();
+
+final class AppLockDelayStateProvider
+    extends $NotifierProvider<AppLockDelayState, int> {
+  AppLockDelayStateProvider._()
+    : super(
+        from: null,
+        argument: null,
+        retry: null,
+        name: r'appLockDelayStateProvider',
+        isAutoDispose: true,
+        dependencies: null,
+        $allTransitiveDependencies: null,
+      );
+
+  @override
+  String debugGetCreateSourceHash() => _$appLockDelayStateHash();
+
+  @$internal
+  @override
+  AppLockDelayState create() => AppLockDelayState();
+
+  /// {@macro riverpod.override_with_value}
+  Override overrideWithValue(int value) {
+    return $ProviderOverride(
+      origin: this,
+      providerOverride: $SyncValueProvider<int>(value),
+    );
+  }
+}
+
+String _$appLockDelayStateHash() => r'29735a7b7e0379a7ef4ed903cf94458ed33c1207';
+
+abstract class _$AppLockDelayState extends $Notifier<int> {
+  int build();
+  @$mustCallSuper
+  @override
+  WhenComplete runBuild() {
+    final ref = this.ref as $Ref<int, int>;
+    final element =
+        ref.element
+            as $ClassProviderElement<
+              AnyNotifier<int, int>,
+              int,
+              Object?,
+              Object?
+            >;
+    return element.handleCreate(ref, build);
+  }
+}
+
+@ProviderFor(SecureScreenState)
+final secureScreenStateProvider = SecureScreenStateProvider._();
+
+final class SecureScreenStateProvider
+    extends $NotifierProvider<SecureScreenState, SecureScreenMode> {
+  SecureScreenStateProvider._()
+    : super(
+        from: null,
+        argument: null,
+        retry: null,
+        name: r'secureScreenStateProvider',
+        isAutoDispose: true,
+        dependencies: null,
+        $allTransitiveDependencies: null,
+      );
+
+  @override
+  String debugGetCreateSourceHash() => _$secureScreenStateHash();
+
+  @$internal
+  @override
+  SecureScreenState create() => SecureScreenState();
+
+  /// {@macro riverpod.override_with_value}
+  Override overrideWithValue(SecureScreenMode value) {
+    return $ProviderOverride(
+      origin: this,
+      providerOverride: $SyncValueProvider<SecureScreenMode>(value),
+    );
+  }
+}
+
+String _$secureScreenStateHash() => r'c6ae5bd48a0a1426094d6dc77174fea153bbc143';
+
+abstract class _$SecureScreenState extends $Notifier<SecureScreenMode> {
+  SecureScreenMode build();
+  @$mustCallSuper
+  @override
+  WhenComplete runBuild() {
+    final ref = this.ref as $Ref<SecureScreenMode, SecureScreenMode>;
+    final element =
+        ref.element
+            as $ClassProviderElement<
+              AnyNotifier<SecureScreenMode, SecureScreenMode>,
+              SecureScreenMode,
+              Object?,
+              Object?
+            >;
+    return element.handleCreate(ref, build);
+  }
+}
+
+@ProviderFor(secureScreenOn)
+final secureScreenOnProvider = SecureScreenOnProvider._();
+
+final class SecureScreenOnProvider extends $FunctionalProvider<bool, bool, bool>
+    with $Provider<bool> {
+  SecureScreenOnProvider._()
+    : super(
+        from: null,
+        argument: null,
+        retry: null,
+        name: r'secureScreenOnProvider',
+        isAutoDispose: true,
+        dependencies: null,
+        $allTransitiveDependencies: null,
+      );
+
+  @override
+  String debugGetCreateSourceHash() => _$secureScreenOnHash();
+
+  @$internal
+  @override
+  $ProviderElement<bool> $createElement($ProviderPointer pointer) =>
+      $ProviderElement(pointer);
+
+  @override
+  bool create(Ref ref) {
+    return secureScreenOn(ref);
+  }
+
+  /// {@macro riverpod.override_with_value}
+  Override overrideWithValue(bool value) {
+    return $ProviderOverride(
+      origin: this,
+      providerOverride: $SyncValueProvider<bool>(value),
+    );
+  }
+}
+
+String _$secureScreenOnHash() => r'761acf2f28c9ce206f19d797927905028d254d5e';
+
+@ProviderFor(HideNotificationContentState)
+final hideNotificationContentStateProvider =
+    HideNotificationContentStateProvider._();
+
+final class HideNotificationContentStateProvider
+    extends $NotifierProvider<HideNotificationContentState, bool> {
+  HideNotificationContentStateProvider._()
+    : super(
+        from: null,
+        argument: null,
+        retry: null,
+        name: r'hideNotificationContentStateProvider',
+        isAutoDispose: true,
+        dependencies: null,
+        $allTransitiveDependencies: null,
+      );
+
+  @override
+  String debugGetCreateSourceHash() => _$hideNotificationContentStateHash();
+
+  @$internal
+  @override
+  HideNotificationContentState create() => HideNotificationContentState();
+
+  /// {@macro riverpod.override_with_value}
+  Override overrideWithValue(bool value) {
+    return $ProviderOverride(
+      origin: this,
+      providerOverride: $SyncValueProvider<bool>(value),
+    );
+  }
+}
+
+String _$hideNotificationContentStateHash() =>
+    r'2d91fe5346f73709cd320b29b8b8b726f722d44c';
+
+abstract class _$HideNotificationContentState extends $Notifier<bool> {
+  bool build();
+  @$mustCallSuper
+  @override
+  WhenComplete runBuild() {
+    final ref = this.ref as $Ref<bool, bool>;
+    final element =
+        ref.element
+            as $ClassProviderElement<
+              AnyNotifier<bool, bool>,
+              bool,
+              Object?,
+              Object?
+            >;
+    return element.handleCreate(ref, build);
+  }
+}

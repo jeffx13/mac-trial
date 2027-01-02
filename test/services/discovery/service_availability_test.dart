@@ -1,0 +1,152 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' show ClientException;
+import 'package:mangayomi/services/discovery/service_availability.dart';
+import 'package:mangayomi/services/discovery/kitsu_discovery.dart';
+import 'package:mangayomi/services/source_failure.dart';
+
+void main() {
+  setUp(ServiceAvailability.forget);
+  tearDown(ServiceAvailability.forget);
+
+  group('reading a refusal', () {
+    final disabled = jsonDecode('''
+      {"errors":[{"message":"The AniList API has been temporarily disabled due to severe stability issues.","status":403}]}
+    ''') as Map<String, dynamic>;
+
+    test("passes on the service's own words rather than inventing any", () {
+      expect(
+        anilistRefusal(403, disabled),
+        'The AniList API has been temporarily disabled due to severe stability issues.',
+      );
+    });
+
+    test('still says something when the body explains nothing', () {
+      expect(anilistRefusal(403, null), contains('403'));
+      expect(anilistRefusal(503, null), contains('server trouble'));
+    });
+
+    test('a normal answer is not a refusal', () {
+      expect(anilistRefusal(200, {'data': {}}), isNull);
+      expect(anilistRefusal(200, disabled), isNull);
+      expect(anilistRefusal(404, null), isNull);
+    });
+  });
+
+  group('the cooldown', () {
+    test('ends by time or by an answer, for that service alone', () {
+      const anilist = DiscoveryService.anilist;
+      ServiceAvailability.markDown(anilist, 'disabled');
+      expect(ServiceAvailability.outage(anilist)?.reason, 'disabled');
+      expect(ServiceAvailability.outage(DiscoveryService.kitsu), isNull);
+
+      ServiceAvailability.markUp(anilist);
+      expect(ServiceAvailability.outage(anilist), isNull);
+
+      ServiceAvailability.markDown(
+        anilist,
+        'disabled',
+        cooldown: Duration.zero,
+      );
+      expect(ServiceAvailability.outage(anilist), isNull);
+    });
+
+    test('what it throws names the service and the reason', () {
+      final outage = ServiceAvailability.markDown(
+        DiscoveryService.anilist,
+        'temporarily disabled',
+      );
+
+      expect(outage.toString(), contains('AniList'));
+      expect(outage.toString(), contains('temporarily disabled'));
+    });
+  });
+
+  group('losing the network', () {
+    test('is not the same as a service refusing', () {
+      for (final (error, lost) in <(Object, bool)>[
+        (const SocketException('Connection reset'), true),
+        (const HttpException('Connection closed'), true),
+        (ClientException('Connection refused'), true),
+        (Exception('Failed host lookup'), true),
+        (StateError('nope'), false),
+      ]) {
+        expect(isNetworkFailure(error), lost, reason: '$error');
+      }
+    });
+  });
+
+  group('the Kitsu fallback', () {
+    final relations = jsonDecode('''
+      {"data":[{"id":"11","type":"mediaRelationships",
+        "attributes":{"role":"side_story"},
+        "relationships":{"destination":{"data":{"type":"anime","id":"2"}}}}],
+       "included":[{"id":"2","type":"anime","attributes":{
+        "canonicalTitle":"Cowboy Bebop: Knockin on Heavens Door",
+        "titles":{"en":"Knockin on Heavens Door","en_jp":"Cowboy Bebop: Tengoku no Tobira"},
+        "synopsis":"A bounty.","subtype":"movie","status":"finished",
+        "episodeCount":1,"averageRating":"81.24","startDate":"2001-09-01",
+        "posterImage":{"large":"https://example.test/p.jpg"}}}]}
+    ''') as Map<String, dynamic>;
+
+    test('stitches the relationship list back onto the media it points at', () {
+      final parsed = kitsuRelationsFrom(relations);
+
+      expect(parsed, hasLength(1));
+      expect(parsed.first.relationType, 'SIDE_STORY');
+      expect(parsed.first.media.english, 'Knockin on Heavens Door');
+    });
+
+    test('Kitsu role names become the AniList names the UI ranks by', () {
+      for (final (role, expected) in [
+        ('spinoff', 'SPIN_OFF'),
+        ('parent_story', 'PARENT'),
+        ('alternative_version', 'ALTERNATIVE_VERSION'),
+      ]) {
+        final body = jsonDecode(
+          jsonEncode(relations).replaceFirst('side_story', role),
+        ) as Map<String, dynamic>;
+        expect(kitsuRelationsFrom(body).first.relationType, expected);
+      }
+    });
+
+    test('what it produces is tagged as Kitsu, because the ids differ', () {
+      final media = kitsuRelationsFrom(relations).first.media;
+
+      expect(media.source, DiscoveryService.kitsu);
+      expect(media.id, 2);
+    });
+
+    test('maps the fields the UI actually reads', () {
+      final media = kitsuRelationsFrom(relations).first.media;
+
+      expect(media.coverImage, 'https://example.test/p.jpg');
+      expect(media.episodes, 1);
+      expect(media.format, 'MOVIE');
+      expect(media.averageScore, 81);
+      expect(media.startYear, 2001);
+      expect(media.startMonth, 9);
+      expect(media.isAnime, true);
+    });
+
+    test('a body with no relations is empty, not a crash', () {
+      expect(kitsuRelationsFrom(null), isEmpty);
+      expect(kitsuRelationsFrom({'data': []}), isEmpty);
+    });
+  });
+
+  test('what the app itself says of a service has words in every language', () {
+    SourceProblem told(String reason) =>
+        sourceProblem(DiscoveryUnavailable(DiscoveryService.kitsu, reason));
+    expect(told('did not answer within 20s'), SourceProblem.timedOut);
+    expect(told('answered something unreadable'), SourceProblem.siteDown);
+    expect(told('answered HTTP 503'), SourceProblem.siteDown);
+    expect(
+      sourceProblem(Exception('AniList is rate limiting requests')),
+      SourceProblem.busy,
+    );
+    expect(told('Their API is closed for now.'), SourceProblem.extension);
+  });
+}

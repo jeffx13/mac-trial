@@ -1,0 +1,75 @@
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:mangayomi/services/remote_webview/remote_webview_host.dart';
+import 'package:mangayomi/utils/log/log.dart';
+import 'package:mangayomi/utils/platform_utils.dart';
+
+abstract final class DarwinRequestInterceptor {
+  static const _channel = MethodChannel('mangayomi/remote_webview_interceptor');
+
+  static const _hex = _HexCodec();
+
+  static Future<bool>? _available;
+
+  static Future<bool> get available => _available ??= _install();
+
+  /// Hex, WebKit throws on characters a URL scheme does not allow
+  static String markerScheme(String sessionId) =>
+      'mangayomi-intercept-${_hex.encode(utf8.encode(sessionId))}';
+
+  @visibleForTesting
+  static String? sessionIdFromMarker(String? encoded) {
+    if (encoded == null) return null;
+    try {
+      return utf8.decode(_hex.decode(encoded));
+    } on FormatException {
+      return null;
+    }
+  }
+
+  static Future<bool> _install() async {
+    if (!isIOS && !isMacOS) return false;
+    try {
+      _channel.setMethodCallHandler(_handle);
+      return await _channel.invokeMethod<bool>('install') ?? false;
+    } catch (error) {
+      Logger.add(
+        LoggerLevel.warning,
+        '[RemoteWebView] Request interception is unavailable: $error',
+      );
+      if (kDebugMode) {
+        debugPrint('[RemoteWebView] interception unavailable: $error');
+      }
+      return false;
+    }
+  }
+
+  static Future<Object?> _handle(MethodCall call) async {
+    if (call.method != 'shouldInterceptRequest') {
+      throw MissingPluginException('Unknown method ${call.method}');
+    }
+    final request = Map<String, dynamic>.from(call.arguments as Map);
+    final session = RemoteWebViewHost.sessionById(
+      sessionIdFromMarker(request['session'] as String?),
+    );
+    if (session == null) return null;
+    return session.interceptForDarwin(request);
+  }
+}
+
+class _HexCodec {
+  const _HexCodec();
+
+  String encode(List<int> bytes) =>
+      bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+
+  List<int> decode(String text) {
+    if (text.length.isOdd) throw const FormatException('odd hex length');
+    return [
+      for (var i = 0; i < text.length; i += 2)
+        int.parse(text.substring(i, i + 2), radix: 16),
+    ];
+  }
+}

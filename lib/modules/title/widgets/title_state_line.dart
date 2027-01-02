@@ -1,0 +1,104 @@
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:mangayomi/models/manga.dart';
+import 'package:mangayomi/models/track.dart';
+import 'package:mangayomi/modules/title/detail_overflow_actions.dart';
+import 'package:mangayomi/providers/l10n_providers.dart';
+import 'package:mangayomi/providers/player_state_provider.dart';
+import 'package:mangayomi/providers/tracker_sync.dart';
+import 'package:mangayomi/repositories/manga_repository.dart';
+import 'package:mangayomi/repositories/track_repository.dart';
+import 'package:mangayomi/services/title_score.dart';
+import 'package:mangayomi/services/trackers/myanimelist.dart';
+import 'package:mangayomi/utils/status_names.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:shiori/shiori.dart';
+
+final _linkProvider = StreamProvider.autoDispose.family<String, int>(
+  (ref, mangaId) => trackRepository.watchByMangaId(mangaId).map((tracks) {
+    final link = scoredLink(tracks);
+    return '${link?.syncId}:${link?.mediaId}';
+  }),
+);
+
+final titleScoreProvider = FutureProvider.autoDispose.family<double?, int>((
+  ref,
+  mangaId,
+) {
+  ref.listen(_linkProvider(mangaId), (before, after) {
+    if (before?.hasValue ?? false) ref.invalidateSelf();
+  });
+  final manga = mangaRepository.findById(mangaId);
+  if (manga == null) return null;
+  final tracks = trackRepository.getAllByMangaId(mangaId);
+  final byName =
+      ref.watch(webEpisodeInfoStateProvider) &&
+      !(manga.isLocalArchive ?? false);
+  if (!byName && scoredLink(tracks) == null) return null;
+  if (titleScores.kept(manga, tracks) case final known?) return known.score;
+  return titleScores.scoreOf(
+    manga,
+    tracks,
+    byName: byName,
+    meanOfMal: (id) {
+      final mal = ref
+          .read(trackersProvider)
+          .of(TrackerProviders.myAnimeList.syncId, manga.itemType);
+      return (mal as MyAnimeList).meanOf(id, mal.isManga);
+    },
+  );
+});
+
+class TitleStateLine extends ConsumerWidget {
+  const TitleStateLine({
+    super.key,
+    required this.manga,
+    required this.isLocalArchive,
+    required this.sourceExist,
+  });
+
+  final Manga manga;
+  final bool isLocalArchive;
+  final bool sourceExist;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final tokens = context.shiori;
+    final l10n = context.l10n;
+    final meta = tokens.text.meta.copyWith(color: tokens.color.fgMuted);
+    final asked = manga.id == null
+        ? const AsyncData<double?>(null)
+        : ref.watch(titleScoreProvider(manga.id!));
+    final score = asked.value;
+    final missing = !isLocalArchive && !sourceExist;
+    final state = [
+      if (manga.status != Status.unknown)
+        getMangaStatusName(manga.status, context),
+      if (!isLocalArchive) '${manga.source!} (${manga.lang!.toUpperCase()})',
+    ].join(' · ');
+    if (state.isEmpty && score == null) return const SizedBox.shrink();
+    final line = Text.rich(
+      TextSpan(
+        text: missing ? '$state · ${l10n.not_installed}' : state,
+        children: [
+          if (score != null || asked.isLoading)
+            TextSpan(
+              text:
+                  '${state.isEmpty ? '' : ' · '}'
+                  '${starScore(score ?? 0).replaceFirst(' ', '\u00a0')}',
+              style: score == null
+                  ? const TextStyle(color: Colors.transparent)
+                  : null,
+              semanticsLabel: score == null ? '' : null,
+            ),
+        ],
+      ),
+      style: meta,
+    );
+    if (!missing) return line;
+    return InkWell(
+      borderRadius: BorderRadius.circular(ShioriShape.badge),
+      onTap: () => changeSourceOf(context, manga),
+      child: line,
+    );
+  }
+}

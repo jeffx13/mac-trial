@@ -1,0 +1,563 @@
+import 'dart:math' as math;
+
+import 'package:material_ui/material_ui.dart';
+import 'package:mangayomi/modules/reader_common/reader_chapter_navigation.dart';
+import 'package:mangayomi/utils/platform_utils.dart';
+import 'package:shiori/shiori.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:mangayomi/repositories/chapter_repository.dart';
+import 'package:mangayomi/repositories/settings_repository.dart';
+import 'package:mangayomi/models/chapter.dart';
+import 'package:mangayomi/models/chapter_lock.dart';
+import 'package:mangayomi/models/manga.dart';
+import 'package:mangayomi/modules/history/history_entry.dart';
+import 'package:mangayomi/modules/reader_common/providers/chapter_display.dart';
+import 'package:mangayomi/modules/reader_common/widgets/episode_picture.dart';
+import 'package:mangayomi/modules/widgets/chapter_range_chips.dart';
+import 'package:mangayomi/modules/widgets/locked_row.dart';
+import 'package:mangayomi/modules/widgets/side_panel.dart';
+import 'package:mangayomi/router/push_router.dart';
+import 'package:mangayomi/utils/extensions/manga_extensions.dart';
+import 'package:mangayomi/providers/l10n_providers.dart';
+import 'package:mangayomi/providers/show_info_provider.dart';
+import 'package:mangayomi/providers/player_state_provider.dart';
+import 'package:mangayomi/services/local_books/audio_title.dart';
+import 'package:mangayomi/services/reader/chapter_name.dart';
+import 'package:mangayomi/services/reader/chapter_progress.dart';
+import 'package:mangayomi/utils/chapter_recognition.dart';
+import 'package:mangayomi/utils/date.dart';
+import 'package:mangayomi/utils/item_type_localization.dart';
+import 'package:mangayomi/utils/utils.dart';
+import 'package:super_sliver_list/super_sliver_list.dart';
+
+Widget Function(Chapter chapter)? chapterDownloadButton;
+
+Widget btnToShowChapterListDialog(
+  BuildContext context,
+  String title,
+  Chapter chapter, {
+  void Function(bool)? onChanged,
+  Color? iconColor,
+}) {
+  return IconButton(
+    tooltip: title,
+    onPressed: () async {
+      onChanged?.call(false);
+      await showChapterListPanel(context, title: title, chapter: chapter);
+      onChanged?.call(true);
+    },
+    icon: Icon(Symbols.format_list_numbered_rounded, color: iconColor),
+  );
+}
+
+Future<void> showChapterListPanel(
+  BuildContext context, {
+  required String title,
+  required Chapter chapter,
+  ReaderPlace? here,
+  ValueChanged<Chapter>? onPick,
+}) => showReaderPanel(
+  context,
+  title: title,
+  child: ChapterListWidget(chapter: chapter, here: here, onPick: onPick),
+);
+
+typedef ReaderPlace = ({int page, int of});
+
+Future<void> showReaderPanel(
+  BuildContext context, {
+  required String title,
+  required Widget child,
+}) {
+  final size = MediaQuery.sizeOf(context);
+  if (size.width <= size.height) {
+    return showShioriSheet<void>(
+      context,
+      title: title,
+      maxHeightFactor: 0.8,
+      scrollable: false,
+      builder: (_) => child,
+    );
+  }
+  return showSidePanel(
+    context,
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsetsDirectional.fromSTEB(
+            ShioriSpace.s16,
+            ShioriSpace.s8,
+            ShioriSpace.s4,
+            ShioriSpace.s4,
+          ),
+          child: Row(
+            children: [
+              Expanded(
+                child: Semantics(
+                  header: true,
+                  child: Text(
+                    title,
+                    style: context.shiori.text.section.copyWith(
+                      color: context.shiori.color.fg,
+                    ),
+                  ),
+                ),
+              ),
+              const SidePanelCloseButton(),
+            ],
+          ),
+        ),
+        Expanded(child: child),
+      ],
+    ),
+  );
+}
+
+class ChapterListWidget extends StatefulWidget {
+  final Chapter chapter;
+
+  final ReaderPlace? here;
+
+  final ValueChanged<Chapter>? onPick;
+
+  const ChapterListWidget({
+    super.key,
+    required this.chapter,
+    this.here,
+    this.onPick,
+  });
+
+  @override
+  State<ChapterListWidget> createState() => _ChapterListWidgetState();
+}
+
+class _ChapterListWidgetState extends State<ChapterListWidget> {
+  final controller = ScrollController();
+  final _listController = ListController();
+  late final chapterList = () {
+    final manga = widget.chapter.manga.value!;
+    // Reload, the reader's copies are older than the progress
+    manga.chapters.loadSync();
+    return manga.getSortedFilteredChapters(current: widget.chapter);
+  }();
+
+  late final canDownload = () {
+    final manga = widget.chapter.manga.value!;
+    return !isTv && !(manga.isLocalArchive ?? false) && sourceOf(manga) != null;
+  }();
+  late final currentChapIndex = chapterList.indexWhere(
+    (c) => c.id == widget.chapter.id,
+  );
+  late final ranges = () {
+    final manga = widget.chapter.manga.value!;
+    return chapterRanges(
+      manga.name ?? '',
+      chapterList,
+      ascending: chapterSortOf(
+        settingsRepository.current,
+        manga.id,
+        manga.itemType,
+      ).reverse!,
+    );
+  }();
+
+  @override
+  void initState() {
+    super.initState();
+    _jumpTo();
+  }
+
+  @override
+  void dispose() {
+    _listController.dispose();
+    controller.dispose();
+    super.dispose();
+  }
+
+  Future<void> _jumpTo() async {
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted || currentChapIndex < 0) return;
+    _listController.jumpToItem(
+      index: currentChapIndex,
+      scrollController: controller,
+      alignment: 0.3,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (ranges.isEmpty) return _list(context);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        ChapterRangeChips(
+          ranges: ranges,
+          onSelected: (start) => _listController.jumpToItem(
+            index: start,
+            scrollController: controller,
+            alignment: 0,
+          ),
+        ),
+        Flexible(child: _list(context)),
+      ],
+    );
+  }
+
+  Widget _list(BuildContext context) {
+    return Scrollbar(
+      interactive: true,
+      thickness: isIOS ? null : 8,
+      radius: const Radius.circular(ShioriShape.card),
+      controller: controller,
+      child: CustomScrollView(
+        controller: controller,
+        shrinkWrap: chapterList.length <= 20,
+        slivers: [
+          SliverPadding(
+            padding: EdgeInsets.only(
+              bottom: MediaQuery.paddingOf(context).bottom,
+            ),
+            sliver: SuperSliverList.builder(
+              listController: _listController,
+              itemCount: chapterList.length,
+              itemBuilder: (context, index) {
+                final chapter = chapterList[index];
+                final currentChap =
+                    currentChapIndex >= 0 &&
+                    chapter == chapterList[currentChapIndex];
+                return ChapterListTile(
+                  chapter: chapter,
+                  currentChap: currentChap,
+                  download: canDownload,
+                  here: currentChap ? widget.here : null,
+                  onPick: widget.onPick,
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class ChapterListTile extends StatefulWidget {
+  final Chapter chapter;
+  final bool currentChap;
+
+  final bool download;
+
+  final ReaderPlace? here;
+
+  const ChapterListTile({
+    super.key,
+    required this.chapter,
+    required this.currentChap,
+    this.download = false,
+    this.here,
+    this.onPick,
+  });
+
+  final ValueChanged<Chapter>? onPick;
+
+  @override
+  State<ChapterListTile> createState() => _ChapterListTileState();
+}
+
+class _ChapterListTileState extends State<ChapterListTile> {
+  late final chapter = widget.chapter;
+  late bool isBookmarked = chapter.isBookmarked!;
+
+  String? _progress(BuildContext context) {
+    final l10n = context.l10n;
+    if (widget.here case final here?) return l10n.page_of(here.page, here.of);
+    if (chapter.isRead!) return null;
+    return historyProgress(chapter.manga.value!.itemType, chapter, l10n);
+  }
+
+  void _open() {
+    Navigator.pop(context);
+    if (widget.currentChap) return;
+    if (widget.onPick case final pick?) return pick(chapter);
+    ReaderChapterNavigation.markNavigatingToChapter();
+    pushReplacementMangaReaderView(context: context, chapter: chapter);
+  }
+
+  Widget _bookmark(ShioriColors c) => IconButton(
+    tooltip: isBookmarked
+        ? context.l10n.remove_bookmark
+        : context.l10n.bookmark,
+    onPressed: () {
+      setState(() => isBookmarked = !isBookmarked);
+      chapter.isBookmarked = isBookmarked;
+      chapterRepository.setBookmarked(chapter.id!, isBookmarked);
+    },
+    icon: Icon(
+      Symbols.bookmark_rounded,
+      fill: isBookmarked ? 1 : 0,
+      color: isBookmarked ? c.accentInk : c.fgMuted,
+    ),
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    return Consumer(
+      builder: (context, ref, _) => isPictured(chapter.manga.value!)
+          ? _episode(context, ref, _lockOf(ref))
+          : _chapter(context, ref, _lockOf(ref)),
+    );
+  }
+
+  ChapterLock? _lockOf(WidgetRef ref) =>
+      widget.currentChap ? null : ref.watchLockOf(chapter);
+
+  Widget _chapter(BuildContext context, WidgetRef ref, ChapterLock? locked) {
+    final tokens = context.shiori;
+    final c = tokens.color;
+    final isRead = chapter.isRead!;
+    final current = widget.currentChap;
+    final manga = chapter.manga.value!;
+    return Semantics(
+      selected: current,
+      child: Material(
+        color: current ? c.chosen : Colors.transparent,
+        child: InkWell(
+          onTap: locked == null ? _open : null,
+          child: Padding(
+            padding: const EdgeInsetsDirectional.fromSTEB(
+              ShioriSpace.s16,
+              2,
+              ShioriSpace.s4,
+              2,
+            ),
+            child: Row(
+              children: [
+                Container(
+                  width: 3,
+                  height: 36,
+                  margin: const EdgeInsetsDirectional.only(
+                    end: ShioriSpace.s12,
+                  ),
+                  decoration: BoxDecoration(
+                    color: isRead || locked != null ? c.hairline : c.accent,
+                    borderRadius: BorderRadius.circular(ShioriShape.badge),
+                  ),
+                ),
+                Expanded(
+                  child: Consumer(
+                    builder: (context, ref, _) {
+                      final name = chapterDisplayName(
+                        chapter,
+                        manga,
+                        context.l10n,
+                        byNumber: ref.watch(
+                          chapterNumberDisplayProvider.select(
+                            (ids) => ids.contains(manga.id),
+                          ),
+                        ),
+                        web: ref.episodeDetail(manga, chapter),
+                      );
+                      final released = (manga.isLocalArchive ?? false)
+                          ? null
+                          : ref.released(manga, chapter);
+                      final about = [
+                        if (locked != null) lockInWords(context.l10n, locked),
+                        ?_progress(context),
+                        if (released != null)
+                          dateFormat('$released', ref: ref, context: context),
+                        if (chapter.scanlator?.isNotEmpty ?? false)
+                          chapter.scanlator!,
+                      ].join(' · ');
+                      return Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 6),
+                        child: LockedFaint(
+                          locked: locked != null,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                name,
+                                style: tokens.text.row.copyWith(
+                                  fontWeight: current
+                                      ? FontWeight.w700
+                                      : FontWeight.w500,
+                                  color: isRead && !current ? c.fgMuted : c.fg,
+                                ),
+                                overflow: TextOverflow.ellipsis,
+                                maxLines: 2,
+                              ),
+                              if (about.isNotEmpty)
+                                Text(
+                                  about,
+                                  style: tokens.caption,
+                                  overflow: TextOverflow.ellipsis,
+                                  maxLines: 2,
+                                ),
+                            ],
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+                const SizedBox(width: ShioriSpace.s8),
+                if (locked != null)
+                  const LockMark()
+                else ...[
+                  _bookmark(c),
+                  if (widget.download) ?chapterDownloadButton?.call(chapter),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _episode(BuildContext context, WidgetRef ref, ChapterLock? locked) {
+    final tokens = context.shiori;
+    final c = tokens.color;
+    final l10n = context.l10n;
+    final manga = chapter.manga.value!;
+    final isRead = chapter.isRead!;
+    final playing = widget.currentChap;
+    final web = ref.episodeDetail(manga, chapter);
+    final said = ref.watch(
+      chapterFactsProvider(manga.id!)
+          .select((facts) => facts.bangumi[chapter.id]?.name),
+    );
+    final byNumber = ref.watch(
+      chapterNumberDisplayProvider.select((ids) => ids.contains(manga.id)),
+    );
+    final (_, number) = ChapterRecognition().seasonAndNumberOf(
+      manga.name ?? '',
+      chapter,
+    );
+    final numbered = number == null || number < 0
+        ? null
+        : numberedChapter(manga, number, l10n);
+    final name = byNumber && numbered != null
+        ? null
+        : episodeName(chapter, manga, web, said, l10n.localeName);
+    final first = name ?? numbered ?? nameOfChapter(chapter, manga, l10n);
+    final released = (manga.isLocalArchive ?? false)
+        ? null
+        : ref.released(manga, chapter);
+    final about = [
+      if (locked != null) lockInWords(l10n, locked),
+      if (released != null) dateFormat('$released', ref: ref, context: context),
+      if (!isRead)
+        ?historyProgress(
+          ItemType.anime,
+          chapter,
+          l10n,
+        )?.replaceAll(' ', '\u00a0'),
+      if (chapter.scanlator?.isNotEmpty ?? false) chapter.scanlator!,
+    ].join(' · ');
+    final blurred =
+        !isRead && !playing && ref.watch(blurUnwatchedPicturesStateProvider);
+    final image = ref.episodeImage(chapter, manga, web);
+    return Semantics(
+      selected: playing,
+      value: isRead
+          ? manga.itemType.finished(l10n, heard: isAudioTitle(manga))
+          : manga.itemType.unfinished(l10n, heard: isAudioTitle(manga)),
+      child: Material(
+        color: playing ? c.chosen : Colors.transparent,
+        child: InkWell(
+          onTap: locked == null ? _open : null,
+          child: Padding(
+            padding: const EdgeInsetsDirectional.fromSTEB(
+              ShioriSpace.s16,
+              ShioriSpace.s8,
+              ShioriSpace.s4,
+              ShioriSpace.s8,
+            ),
+            child: LayoutBuilder(
+              builder: (context, box) {
+                final width = math.min(96.0, box.maxWidth * 0.25);
+                return Row(
+                  children: [
+                    Container(
+                      width: 3,
+                      height: image == null ? 36 : width * 9 / 16,
+                      margin: EdgeInsetsDirectional.only(
+                        end: image == null ? ShioriSpace.s12 : ShioriSpace.s8,
+                      ),
+                      decoration: BoxDecoration(
+                        color: isRead || locked != null ? c.hairline : c.accent,
+                        borderRadius: BorderRadius.circular(ShioriShape.pill),
+                      ),
+                    ),
+                    if (image != null) ...[
+                      LockedFaint(
+                        locked: locked != null,
+                        child: EpisodePicture(
+                          image: image,
+                          width: width,
+                          blurred: blurred,
+                          dimmed: isRead && !playing,
+                          playing: playing,
+                          progress: isRead
+                              ? null
+                              : shareDone(ItemType.anime, chapter),
+                          opens: true,
+                        ),
+                      ),
+                      const SizedBox(width: ShioriSpace.s12),
+                    ],
+                    Expanded(
+                      child: LockedFaint(
+                        locked: locked != null,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          spacing: 2,
+                          children: [
+                            Text(
+                              first,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: tokens.text.row.copyWith(
+                                color: isRead && !playing ? c.fgMuted : c.fg,
+                                fontWeight: playing
+                                    ? FontWeight.w700
+                                    : FontWeight.w500,
+                              ),
+                            ),
+                            if (name != null && numbered != null)
+                              Text(numbered, style: tokens.caption),
+                            if (about.isNotEmpty)
+                              Text(
+                                about,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: tokens.caption,
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    if (locked != null)
+                      const LockMark()
+                    else ...[
+                      _bookmark(c),
+                      if (widget.download)
+                        ?chapterDownloadButton?.call(chapter),
+                    ],
+                  ],
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+bool isPictured(Manga manga) =>
+    manga.itemType == ItemType.anime && !isAudioTitle(manga);

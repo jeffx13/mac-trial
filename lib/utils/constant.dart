@@ -1,0 +1,79 @@
+import 'package:mangayomi/l10n/generated/app_localizations.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:mangayomi/models/manga.dart';
+import 'package:mangayomi/models/track.dart';
+
+const defaultUserAgent =
+    "Mozilla/5.0 (Linux; Android 13; 22081212UG Build/TKQ1.220829.002; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/114.0.5735.131 Mobile Safari/537.36";
+
+/// Only for Cloudflare metadata APIs, sources reject it. Bump when rejected
+const metadataApiUserAgent =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36";
+
+/// Some servers refuse a browser UA or answer it with a page
+const plainUserAgent = 'MediaReader/1.0';
+
+const appMarkAsset = 'assets/app_icons/mark.png';
+
+const transparentAsset = 'assets/transparent.png';
+
+TrackStatus toTrackStatus(TrackStatus status, ItemType itemType, int syncId) {
+  return itemType == ItemType.anime && syncId == 2
+      ? switch (status) {
+          TrackStatus.reading => TrackStatus.watching,
+          TrackStatus.planToRead => TrackStatus.planToWatch,
+          TrackStatus.reReading => TrackStatus.reWatching,
+          _ => status,
+        }
+      : status;
+}
+
+String trackerName(AppLocalizations l10n, int id) =>
+    id == TrackerProviders.local.syncId ? l10n.local : trackInfos(id).$2;
+
+(String, String, Color) trackInfos(int id) {
+  return switch (id) {
+    1 => (
+      "assets/trackers_icons/tracker_mal.webp",
+      "MyAnimeList",
+      const Color.fromRGBO(46, 81, 162, 1),
+    ),
+    2 => (
+      "assets/trackers_icons/tracker_anilist.webp",
+      "AniList",
+      const Color.fromRGBO(51, 37, 50, 1),
+    ),
+    3 => (
+      "assets/trackers_icons/tracker_kitsu.webp",
+      "Kitsu",
+      const Color.fromRGBO(18, 25, 35, 1),
+    ),
+    4 => (
+      "assets/trackers_icons/tracker_simkl.webp",
+      "Simkl",
+      const Color.fromRGBO(8, 8, 8, 1),
+    ),
+    7 => (
+      "assets/trackers_icons/tracker_bangumi.webp",
+      "Bangumi",
+      const Color.fromRGBO(240, 145, 153, 1),
+    ),
+    6 => (
+      "assets/trackers_icons/tracker_local.png",
+      "Local",
+      const Color.fromRGBO(190, 22, 36, 1),
+    ),
+    _ => (
+      "assets/trackers_icons/tracker_trakt.webp",
+      "Trakt",
+      const Color.fromRGBO(175, 54, 162, 1),
+    ),
+  };
+}
+
+String toImgUrl(String url) {
+  return url.isEmpty ? _emptyImg : url;
+}
+
+const _emptyImg =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";

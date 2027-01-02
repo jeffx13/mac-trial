@@ -1,0 +1,144 @@
+import 'package:material_ui/material_ui.dart';
+import 'package:shiori/shiori.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:mangayomi/models/manga.dart';
+import 'package:mangayomi/modules/library/widgets/library_settings_sheet.dart';
+import 'package:mangayomi/providers/l10n_providers.dart';
+import 'package:mangayomi/modules/library/tv_home/tv_home_layout.dart';
+
+class TvHomeTopBar extends StatelessWidget {
+  const TvHomeTopBar({
+    super.key,
+    required this.controller,
+    required this.entries,
+    required this.onChanged,
+  });
+  final TextEditingController controller;
+
+  final List<Manga> entries;
+  final ValueChanged<String> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = context.shiori.color.accentInk;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(22, 16, 22, 6),
+      child: Row(
+        children: [
+          Expanded(
+            child: Focus(
+              canRequestFocus: false,
+              skipTraversal: true,
+              onKeyEvent: (node, event) {
+                if (event is KeyDownEvent &&
+                    event.logicalKey == LogicalKeyboardKey.arrowRight) {
+                  final sel = controller.selection;
+                  final atEnd =
+                      !sel.isValid || sel.baseOffset >= controller.text.length;
+                  if (atEnd) {
+                    FocusScope.of(context)
+                        .focusInDirection(TraversalDirection.right);
+                    return KeyEventResult.handled;
+                  }
+                }
+                return KeyEventResult.ignored;
+              },
+              child: TextField(
+                controller: controller,
+                onChanged: onChanged,
+                textInputAction: TextInputAction.search,
+                onSubmitted: (_) =>
+                    FocusScope.of(context)
+                        .focusInDirection(TraversalDirection.down),
+                decoration: InputDecoration(
+                  isDense: true,
+                  filled: true,
+                  hintText: context.l10n.search_your_anime,
+                  prefixIcon: const Icon(
+                    Symbols.search_rounded,
+                    fill: 1,
+                    size: 20,
+                  ),
+                  contentPadding: const EdgeInsets.symmetric(
+                    vertical: 12,
+                    horizontal: 12,
+                  ),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(ShioriShape.sheet),
+                    borderSide: BorderSide.none,
+                  ),
+                  focusedBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(ShioriShape.sheet),
+                    borderSide: BorderSide(color: accent, width: 2),
+                  ),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(ShioriShape.sheet),
+                    borderSide: BorderSide.none,
+                  ),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 12),
+          _LibrarySettingsButton(entries: entries),
+        ],
+      ),
+    );
+  }
+}
+
+class _LibrarySettingsButton extends ConsumerStatefulWidget {
+  const _LibrarySettingsButton({required this.entries});
+
+  final List<Manga> entries;
+
+  @override
+  ConsumerState<_LibrarySettingsButton> createState() =>
+      _LibrarySettingsButtonState();
+}
+
+class _LibrarySettingsButtonState
+    extends ConsumerState<_LibrarySettingsButton> {
+  bool _focused = false;
+
+  void _open() => showLibrarySettingsSheet(
+    context: context,
+    itemType: ItemType.anime,
+    entries: widget.entries,
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = context.shiori.color.accentInk;
+    return Focus(
+      onFocusChange: (f) => setState(() => _focused = f),
+      onKeyEvent: (node, event) {
+        // Open on key up, or the sheet gets this press's key repeats
+        if (event is KeyUpEvent && isTvSelectKey(event.logicalKey)) {
+          _open();
+          return KeyEventResult.handled;
+        }
+        if (isTvSelectKey(event.logicalKey)) return KeyEventResult.handled;
+        return KeyEventResult.ignored;
+      },
+      child: GestureDetector(
+        onTap: _open,
+        child: AnimatedContainer(
+          duration: ShioriMotion.fast,
+          padding: const EdgeInsets.all(11),
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: _focused ? accent : accent.withValues(alpha: Alphas.focus),
+          ),
+          child: Icon(
+            Symbols.filter_list_rounded,
+            fill: 1,
+            size: 22,
+            color: _focused ? ShioriColors.onFill(accent) : accent,
+          ),
+        ),
+      ),
+    );
+  }
+}

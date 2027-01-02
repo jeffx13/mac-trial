@@ -1,0 +1,70 @@
+import 'package:material_ui/material_ui.dart';
+
+import '../tokens.dart';
+
+class ShioriLoading extends StatelessWidget {
+  const ShioriLoading({super.key, this.label}) : inline = false;
+
+  const ShioriLoading.inline({super.key}) : label = null, inline = true;
+
+  final String? label;
+  final bool inline;
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = context.shiori;
+    final size = tokens.scaled(inline ? 20 : 32);
+    final indicator = SizedBox.square(
+      dimension: size,
+      child: CircularProgressIndicator(
+        strokeWidth: inline ? 2.5 : 3.5,
+        strokeCap: StrokeCap.round,
+        color: tokens.color.accent,
+      ),
+    );
+    if (inline) return indicator;
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(ShioriSpace.s24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          spacing: ShioriSpace.s16,
+          children: [
+            indicator,
+            if (label != null)
+              Semantics(
+                liveRegion: true,
+                child: Text(
+                  label!,
+                  textAlign: TextAlign.center,
+                  style: tokens.text.meta.copyWith(color: tokens.color.fgMuted),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class ShioriProgressBar extends StatelessWidget {
+  const ShioriProgressBar({super.key, this.value, this.height = 6, this.color});
+
+  final double? value;
+  final double height;
+  final Color? color;
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = context.shiori;
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(ShioriShape.pill),
+      child: LinearProgressIndicator(
+        value: value?.clamp(0.0, 1.0),
+        minHeight: height,
+        color: color ?? tokens.color.accent,
+        backgroundColor: tokens.color.ink3,
+      ),
+    );
+  }
+}

@@ -1,0 +1,5 @@
+PRODUCT_NAME = Tabiyomi
+
+PRODUCT_BUNDLE_IDENTIFIER = app.tabiyomi
+
+PRODUCT_COPYRIGHT = Copyright © 2023 kodjodevf, 2026 jeffx13. GNU AGPL 3.0.
